@@ -298,8 +298,9 @@ type QuotaError =
 
 let quotaState: QuotaDisplayState | null = null;
 let quotaTimerId: ReturnType<typeof setInterval> | null = null;
-/** session 存活标志：session_shutdown 置 false，session_start 置 true，用于守卫异步回调 */
-let sessionActive = false;
+/** 每次会话单独持有生命周期，旧任务即使在新会话启动后仍保持取消。 */
+let sessionLifetime: AbortController | null = null;
+let restartQuotaTimer: (() => void) | null = null;
 let tokenConfig: TokenConfig | null = null;
 let lastQuotaProvider: string | null = null;
 
@@ -563,10 +564,11 @@ function buildMetricSegments(theme: ExtensionContext["ui"]["theme"], ctx: Extens
   if (curProvider !== lastQuotaProvider) {
     // 跨 provider 切换：force refresh（绕过缓存，避免 P7）
     if (lastQuotaProvider !== null || curProvider !== null) {
+      const signal = sessionLifetime?.signal;
       setTimeout(() => {
-        if (!sessionActive) return;
+        if (!signal || signal.aborted) return;
         refreshQuotaOnce(ctx, true)
-          .then(() => requestFooterRender?.())
+          .then(() => { if (!signal.aborted) requestFooterRender?.(); })
           .catch(() => { /* ctx 已失效（session 被替换），忽略 */ });
       }, 0);
     }
@@ -751,7 +753,7 @@ function scheduleShardRebuild(): void {
 // 报表页面是 file:// 静态页，无法创建进程，所以「启动/停止定时统计」
 // 必须由 pi 进程内的 HTTP 服务承接。服务随 /stats 统计查询拉起，
 // 页面只负责查询状态和下发停止指令。
-// 跨 /reload 复用：新实例若发现端口已在监听，说明旧实例还在跑，直接沿用状态。
+// 会话结束时关闭服务，包括正在启动的监听。
 
 let statsServer: StatsServer | null = null;
 let statsServerStarting: Promise<StatsServer | null> | null = null;
@@ -760,9 +762,10 @@ let statsServerUrl = "";
 const STATS_INTERVAL_MS = 60_000;   // 默认 1 分钟
 
 async function ensureStatsServer(
-  pi: ExtensionAPI,
+  signal: AbortSignal,
   notify?: (text: string) => void,
 ): Promise<StatsServer | null> {
+  if (signal.aborted) return null;
   if (statsServer) return statsServer;
   if (statsServerStarting) return statsServerStarting;
 
@@ -779,11 +782,16 @@ async function ensureStatsServer(
     });
     try {
       await srv.listen();
+      if (signal.aborted) {
+        await srv.close();
+        return null;
+      }
       statsServer = srv;
       statsServerUrl = `http://127.0.0.1:${srv.port}/`;
       // 服务不阻止进程退出：pi 关掉后页面自然显示「服务未运行」
       return srv;
     } catch (error) {
+      if (signal.aborted) return null;
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "EADDRINUSE") {
         notify?.(`端口 ${DEFAULT_PORT} 已被其它程序占用，服务未启动`);
@@ -1323,24 +1331,18 @@ async function pickQuotaPlan(ctx: ExtensionContext, provider: string): Promise<s
 }
 
 /** 保存套餐选择（plan=null 表示关闭），刷新 footer 并提示结果。 */
-async function applyQuotaPlan(ctx: ExtensionContext, provider: string, plan: TokenPlan | null): Promise<void> {
+async function applyQuotaPlan(ctx: ExtensionContext, provider: string, plan: TokenPlan | null, signal: AbortSignal): Promise<void> {
   const defaults: TokenConfig = { ...DEFAULT_TOKEN_CONFIG };
   const planId = plan ? plan.id : null;
   tokenConfig = tokenConfig
     ? { ...tokenConfig, providerPlans: { ...tokenConfig.providerPlans, [provider]: planId } }
     : { ...defaults, providerPlans: { [provider]: planId } };
   await saveTokenConfig(tokenConfig);
+  if (signal.aborted) return;
   lastQuotaProvider = provider;
   quotaState = null;
   if (plan) await forceRefreshQuota(ctx);
-  if (quotaTimerId) clearInterval(quotaTimerId);
-  quotaTimerId = setInterval(async () => {
-    if (!sessionActive) return;
-    try {
-      await refreshQuotaOnce(ctx);
-    } catch { /* ctx 已失效（session 被替换），忽略 */ }
-    requestFooterRender?.();
-  }, (tokenConfig?.ttl || 60) * 1000);
+  if (signal.aborted) return;
   requestFooterRender?.();
   if (!plan) {
     ctx.ui.notify(provider + " 的套餐用量已关闭", "info");
@@ -1990,7 +1992,8 @@ function formatQuotaError(state: QuotaDisplayState | null | undefined): string {
  * 刷新套餐用量。
  * force=true 时绕过缓存（用于 provider 切换 / 手动刷新 / session_start）。
  */
-async function refreshQuota(ctx: ExtensionContext, force = false): Promise<void> {
+async function refreshQuota(ctx: ExtensionContext, force: boolean, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return;
   // 1. 先检测 provider 变化（可能清空 quotaState）
   detectAndHandleProviderChange(ctx);
 
@@ -2021,6 +2024,7 @@ async function refreshQuota(ctx: ExtensionContext, force = false): Promise<void>
     && typeof authEntry.expires === "number"
     && Date.now() >= authEntry.expires - 60_000) {
     freshAccess = await ensureFreshOAuth(curProvider, authEntry);
+    if (signal.aborted) return;
     const mem = freshAccess ? refreshedOAuthAccess.get(curProvider) : null;
     oauthExpired = !mem || Date.now() >= mem.expires - 60_000;
   }
@@ -2031,6 +2035,7 @@ async function refreshQuota(ctx: ExtensionContext, force = false): Promise<void>
       ? await ctx.modelRegistry.getApiKeyForProvider(curProvider)
       : null)
     : freshAccess ?? resolveApiKey(plan, curProvider);
+  if (signal.aborted) return;
   if (!key && !plan.needsLogin) {
     quotaState = buildErrorState(curProvider, plan.id, plan.requiresOAuth
       ? { kind: "oauth_missing", provider: curProvider }
@@ -2041,6 +2046,7 @@ async function refreshQuota(ctx: ExtensionContext, force = false): Promise<void>
 
   // 4. 读缓存（force 时跳过）
   const cache = await readQuotaCache();
+  if (signal.aborted) return;
   const cached = cache[plan.id];
   if (oauthExpired) {
     if (cached) {
@@ -2075,8 +2081,10 @@ async function refreshQuota(ctx: ExtensionContext, force = false): Promise<void>
   // 5. 调接口
   try {
     const data = await plan.fetchQuota(plan, key ?? "", { timeoutMs: tokenConfig?.quotaTimeoutMs });
+    if (signal.aborted) return;
     cache[plan.id] = { fetchedAt: Date.now(), ttl: ttlMs, data };
     await writeQuotaCache(cache);
+    if (signal.aborted) return;
     const fmt = plan.format(data, planFormatCtx());
     // format 可能返回 "无数据" 颜色为 err
     if (fmt.color === "err" && fmt.display === "无数据") {
@@ -2094,6 +2102,7 @@ async function refreshQuota(ctx: ExtensionContext, force = false): Promise<void>
       fetchedAt: Date.now(),
     };
   } catch (e: any) {
+    if (signal.aborted) return;
     // 套餐自带静默失败（如 mimo 登录态不可用）：隐藏该段，不打扰
     if (e?.silent) {
       quotaState = null;
@@ -2116,7 +2125,6 @@ async function forceRefreshQuota(ctx: ExtensionContext) {
   // 自动路径（session_start / provider 变化 / 定时器）一律不清。
   resetMimoLoginBackoff();
   await refreshQuotaOnce(ctx, true);
-  requestFooterRender?.();
 }
 
 /**
@@ -2127,6 +2135,8 @@ let quotaRefreshInFlight: Promise<void> | null = null;
 /** 在途刷新期间收到的 force 请求：不能被降级成复用，结束后补跑一次 */
 let quotaRefreshPendingForce = false;
 function refreshQuotaOnce(ctx: ExtensionContext, force = false): Promise<void> {
+  const signal = sessionLifetime?.signal;
+  if (!signal || signal.aborted) return Promise.resolve();
   if (quotaRefreshInFlight) {
     if (force) quotaRefreshPendingForce = true;
     mimoLog("refresh-dedup", `force=${force} 复用进行中的刷新${force ? "（已标记补跑 force）" : ""}`);
@@ -2134,15 +2144,15 @@ function refreshQuotaOnce(ctx: ExtensionContext, force = false): Promise<void> {
   }
   const p = (async () => {
     let nextForce = force;
-    for (;;) {
+    while (!signal.aborted) {
       quotaRefreshPendingForce = false;
-      await refreshQuota(ctx, nextForce);
-      if (!quotaRefreshPendingForce) break;
+      await refreshQuota(ctx, nextForce, signal);
+      if (signal.aborted || !quotaRefreshPendingForce) break;
       nextForce = true;
       mimoLog("refresh-deferred-force", "在途刷新结束，补跑一次 force");
     }
   })().finally(() => {
-    quotaRefreshInFlight = null;
+    if (quotaRefreshInFlight === p) quotaRefreshInFlight = null;
   });
   quotaRefreshInFlight = p;
   return p;
@@ -2158,6 +2168,20 @@ async function invalidateAllQuotaCache() {
 }
 
 // ── /stats 命令 ──────────────────────────────────────────
+
+function withStatsSession(run: (args: string, ctx: ExtensionContext, signal: AbortSignal) => Promise<void>) {
+  return async (args: string, ctx: ExtensionContext): Promise<void> => {
+    const signal = sessionLifetime?.signal;
+    if (!signal || signal.aborted) return;
+    try {
+      await run(args, ctx, signal);
+    } catch (error) {
+      // 只忽略会话已结束后的旧上下文错误，其它异常继续交给 Pi 报告。
+      if (!signal.aborted || !(error instanceof Error)
+        || !error.message.startsWith("This extension ctx is stale")) throw error;
+    }
+  };
+}
 
 /** 时间窗口聚合记录 → TokenBucket（hourly / daily 共用） */
 function periodBucket(d: {
@@ -2369,10 +2393,11 @@ function openInBrowser(targetPath: string): boolean {
  * 无法删除磁盘文件；要让「点一下就删」生效必须额外起一个本地服务，
  * 为一个低频操作多养一个端口不划算，因此入口放在 pi 的菜单里。
  */
-async function purgeData(ctx: ExtensionContext, pi: ExtensionAPI) {
+async function purgeData(ctx: ExtensionContext, pi: ExtensionAPI, signal: AbortSignal) {
   const theme = ctx.ui.theme;
 
   const dates = await listAllDates();
+  if (signal.aborted) return;
   if (!dates.length) {
     ctx.ui.notify("没有可清除的统计数据", "info");
     return;
@@ -2388,7 +2413,7 @@ async function purgeData(ctx: ExtensionContext, pi: ExtensionAPI) {
     `指定日期区间`,
     `全部历史数据（${earliest} ~ ${today}，共 ${dates.length} 天）`,
   ]);
-  if (!mode) return;
+  if (!mode || signal.aborted) return;
 
   let from = earliest;
   let to = today;
@@ -2396,14 +2421,15 @@ async function purgeData(ctx: ExtensionContext, pi: ExtensionAPI) {
   else if (mode.startsWith("最近 30 天")) from = getDateStr(Date.now() - 29 * 86400000);
   else if (mode.startsWith("最近 90 天")) from = getDateStr(Date.now() - 89 * 86400000);
   else if (mode.startsWith("指定")) {
-    const picked = await pickDateRange(ctx, earliest, today);
-    if (!picked) return;
+    const picked = await pickDateRange(ctx, earliest, today, signal);
+    if (!picked || signal.aborted) return;
     from = picked.from;
     to = picked.to;
   }
 
   // 2. 先算清楚要删什么，再让用户确认
   const plan = await planPurge({ from, to });
+  if (signal.aborted) return;
   if (isEmpty(plan)) {
     ctx.ui.notify(`${from} ~ ${to} 之间没有统计数据`, "info");
     return;
@@ -2423,10 +2449,11 @@ async function purgeData(ctx: ExtensionContext, pi: ExtensionAPI) {
   ].join("\n");
 
   const ok = await ctx.ui.confirm("确认清除统计数据", summary);
-  if (!ok) return;
+  if (!ok || signal.aborted) return;
 
   // 3. 执行
   const result = await runPurge(plan);
+  if (signal.aborted) return;
 
   const lines = [
     theme.fg(result.failures.length ? "warning" : "accent", theme.bold("清除完成")),
@@ -2452,9 +2479,10 @@ async function pickDateRange(
   ctx: ExtensionContext,
   earliest: string,
   today: string,
+  signal: AbortSignal,
 ): Promise<{ from: string; to: string } | null> {
   const from = (await ctx.ui.input(`起始日期（YYYY-MM-DD，不早于 ${earliest}）`, earliest))?.trim();
-  if (!from || !/^\d{4}-\d{2}-\d{2}$/.test(from)) return null;
+  if (signal.aborted || !from || !/^\d{4}-\d{2}-\d{2}$/.test(from)) return null;
   const to = (await ctx.ui.input(`结束日期（YYYY-MM-DD，不晚于 ${today}）`, today))?.trim();
   if (!to || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return null;
   return from <= to ? { from, to } : { from: to, to: from };
@@ -2466,26 +2494,30 @@ async function pickDateRange(
  * 不再依赖终端超链接：实测 Tabby 等终端不支持 OSC 8，ctrl+click 无反应。
  * 改为直接开浏览器；即使打开失败也会把路径打出来，可手动复制。
  */
-async function showHtmlReport(ctx: ExtensionContext, pi: ExtensionAPI) {
+async function showHtmlReport(ctx: ExtensionContext, pi: ExtensionAPI, signal: AbortSignal) {
   const theme = ctx.ui.theme;
   let result: Awaited<ReturnType<typeof writeReportData>>;
   try {
     result = await writeReportData();
   } catch (error) {
-    ctx.ui.notify(
-      `生成网页数据失败：${error instanceof Error ? error.message : String(error)}`,
-      "error",
-    );
+    if (!signal.aborted) {
+      ctx.ui.notify(
+        `生成网页数据失败：${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+    }
     return;
   }
+  if (signal.aborted) return;
+
+  // 先拉起本地服务，页面打开后即可读取服务状态。
+  const srv = await ensureStatsServer(signal, (msg) => ctx.ui.notify(msg, "warning"));
+  if (signal.aborted) return;
+  if (srv) srv.start();
 
   const url = pathToFileURL(REPORT_HTML_PATH).href;
   const opened = openInBrowser(REPORT_HTML_PATH);
   const sizeKb = Math.round(result.bytes / 1024);
-
-  // 顺手拉起本地服务并开始定时统计：页面顶部据此显示服务状态
-  const srv = await ensureStatsServer(pi, (msg) => ctx.ui.notify(msg, "warning"));
-  if (srv) srv.start();
 
   const serviceLine = srv
     ? theme.fg("dim", `  服务：${statsServerUrl}（每 1 分钟自动统计，页面可停）`)
@@ -3041,12 +3073,12 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
   // ── session_shutdown: 清理跨 session 资源（定时器 / footer 引用）───────
 
   pi.on("session_shutdown", async (_event, _ctx) => {
-    // session 替换（/new /resume /fork）或 /reload 时旧 ctx 会失效，
-    // 必须在此清掉旧实例的定时器与闭包引用，否则定时器回调访问旧 ctx
-    // 会抛 "extension ctx is stale" 导致 pi 崩溃退出。
-    // 注意：reload 会重新执行本文件（全新实例、quotaTimerId 为 null），
-    // 所以只有这里能清掉旧实例的定时器，不能依赖 session_start 里的清理。
-    sessionActive = false;
+    // 先取消旧命令和回调，再释放本会话持有的资源。
+    sessionLifetime?.abort();
+    sessionLifetime = null;
+    restartQuotaTimer = null;
+    quotaRefreshInFlight = null;
+    quotaRefreshPendingForce = false;
     resetSessionStats();
     // 不保留上一个会话的模型指针：新 session 由重放/ctx 重新确定
     stats.activeModelKey = null;
@@ -3055,56 +3087,62 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
       clearInterval(quotaTimerId);
       quotaTimerId = null;
     }
-    // 本地服务随 session 一起停：/reload 时旧实例必须让出端口，
-    // 否则新实例 listen 会 EADDRINUSE，页面右上角一直显示「服务未运行」
-    if (statsServer) {
-      void statsServer.close().catch(() => {});
-      statsServer = null;
-      statsServerUrl = "";
-    }
+    const server = statsServer;
+    statsServer = null;
+    statsServerUrl = "";
     requestFooterRender = null;
     lastQuotaProvider = null;
     quotaState = null;
-    sessionStartedAt = 0;
     bindMimoFeedback(null, null);
+    // 等待已启动或正在启动的监听退出，避免重载后端口仍被旧实例占用。
+    await Promise.allSettled([statsServerStarting, server?.close()]);
   });
 
   // ── session_start: 恢复累计状态 + 注册 footer ───────
 
   pi.on("session_start", async (_event, ctx) => {
-    sessionActive = true;
+    sessionLifetime = new AbortController();
+    const { signal } = sessionLifetime;
     sessionStartedAt = Date.now();
     await rebuildFromHistory(ctx);
+    if (signal.aborted) return;
     bindMimoFeedback(
       typeof ctx.ui?.setWorkingMessage === "function"
-        ? (message: string) => ctx.ui.setWorkingMessage!(message)
+        ? (message: string) => { if (!signal.aborted) ctx.ui.setWorkingMessage!(message); }
         : null,
-      (message: string) => ctx.ui.notify(message, "info"),
+      (message: string) => { if (!signal.aborted) ctx.ui.notify(message, "info"); },
     );
 
     // 套餐用量：加载配置 + 定时刷新
-    tokenConfig = await loadTokenConfig();
-    displayConfig = await loadDisplayConfig();
+    const loadedTokenConfig = await loadTokenConfig();
+    const loadedDisplayConfig = await loadDisplayConfig();
+    if (signal.aborted) return;
+    tokenConfig = loadedTokenConfig;
+    displayConfig = loadedDisplayConfig;
     lastQuotaProvider = null; // 强制让 refreshQuota 检测一次
     quotaState = null;
     // P7 修复：清空所有 plan 的缓存（避免跨 session 复用旧数据）
     await invalidateAllQuotaCache();
-    if (quotaTimerId) clearInterval(quotaTimerId);
+    if (signal.aborted) return;
     // 第一次强制刷新（绕缓存）
     await refreshQuotaOnce(ctx, true);
+    if (signal.aborted) return;
     requestFooterRender?.();
-    quotaTimerId = setInterval(async () => {
-      if (!sessionActive) return;
-      try {
-        // 定时器也先检测 provider 变化；变化则 force refresh
-        if (ctx.model?.provider !== lastQuotaProvider) {
-          await refreshQuotaOnce(ctx, true);
-        } else {
-          await refreshQuotaOnce(ctx, false);
-        }
-      } catch { /* ctx 已失效（session 被替换），忽略本次刷新 */ }
-      requestFooterRender?.();
-    }, (tokenConfig?.ttl || 60) * 1000);
+
+    // 定时器始终使用 session_start 的上下文，不保留 /stats 命令的上下文。
+    restartQuotaTimer = () => {
+      if (signal.aborted) return;
+      if (quotaTimerId) clearInterval(quotaTimerId);
+      quotaTimerId = setInterval(async () => {
+        if (signal.aborted) return;
+        try {
+          const changed = (ctx.model?.provider ?? null) !== lastQuotaProvider;
+          await refreshQuotaOnce(ctx, changed);
+        } catch { /* 后台刷新失败不影响会话 */ }
+        if (!signal.aborted) requestFooterRender?.();
+      }, (tokenConfig?.ttl || 60) * 1000);
+    };
+    restartQuotaTimer();
 
 
     ctx.ui.setFooter((tui, theme, footerData) => {
@@ -3120,7 +3158,7 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
         invalidate() {},
         render(width: number): string[] {
           // session 替换后旧 footer 可能仍被 TUI 渲染，此时 ctx 已失效，直接返回空
-          if (!sessionActive) return [];
+          if (signal.aborted) return [];
           // ── 上行：指标左对齐，模型名右对齐 ──────────
           const metrics = buildMetricSegments(theme, ctx);
 
@@ -3166,11 +3204,11 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
 
   pi.registerCommand("stats", {
     description: "Token 统计与网页报表",
-    handler: async (args, ctx) => {
+    handler: withStatsSession(async (args, ctx, signal) => {
       let arg = args.trim();
       const fromMainMenu = !arg;
 
-      mainMenu: while (true) {
+      mainMenu: while (!signal.aborted) {
         // 无参 → 主菜单：统计查询不再需要记参数，套餐/配置入口也在这里
         if (!arg) {
           const main = await ctx.ui.select("Token 统计", [
@@ -3179,15 +3217,15 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
             "套餐配额配置",
             "清除历史统计",
           ]);
-          if (!main) return;
+          if (!main || signal.aborted) return;
           if (main === "清除历史统计") {
-            await purgeData(ctx, pi);
+            await purgeData(ctx, pi, signal);
             return;
           }
           if (main === "统计查询") {
             // 统计查询直接出网页报表并开浏览器，选中即结束，不回主菜单
             // （网页已覆盖日/周/月/年所有查询维度，终端不再另列表格入口）
-            await showHtmlReport(ctx, pi);
+            await showHtmlReport(ctx, pi, signal);
             return;
           }
           if (main === "套餐配额配置") arg = "plan";
@@ -3206,6 +3244,7 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
         // 前置检查不通过（如缺 Chrome）时留在界面重选；选中后保存并关闭弹窗。
         while (true) {
           const choice = await pickQuotaPlan(ctx, provider);
+          if (signal.aborted) return;
           if (!choice) {
             // esc：与「状态栏配置」保持一致 —— 回主菜单；直接用 /stats plan 进入则关闭命令
             if (fromMainMenu) {
@@ -3219,17 +3258,18 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
           if (choice !== "关闭" && !plan) continue;
           if (plan) {
             const prereq = await checkLoginPlanPrereq(plan);
+            if (signal.aborted) return;
             if (prereq) {
               ctx.ui.notify("无法启用「" + plan.name + "」\n" + prereq, "warning");
               continue; // 留在选择界面重选
             }
           }
-          await applyQuotaPlan(ctx, provider, plan);
+          await applyQuotaPlan(ctx, provider, plan, signal);
           return; // 选中即关闭弹窗
         }
       }
       if (arg === "config") {
-        configMenu: while (true) {
+        configMenu: while (!signal.aborted) {
         const allDisplayKeys = DISPLAY_GROUPS.flatMap((g) => g.keys);
         const enabledCount = allDisplayKeys.filter((k) => displayConfig.items[k]).length;
         const subChoice = await ctx.ui.select("状态栏配置", [
@@ -3242,6 +3282,7 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
           "查询超时    " + Math.round((tokenConfig?.quotaTimeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS) / 1000) + "s",
           "恢复默认",
         ]);
+        if (signal.aborted) return;
         if (!subChoice) {
           // esc：退回上一层（主菜单）；直接用 /stats config 进入则关闭命令
           if (fromMainMenu) ctx.ui.notify("已返回主菜单", "info");
@@ -3275,6 +3316,7 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
                   theme,
                   done,
                   async (ids) => {
+                    if (signal.aborted) return;
                     const marked = new Set(ids);
                     displayConfig = {
                       ...displayConfig,
@@ -3283,19 +3325,19 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
                       ) as Record<DisplayKey, boolean>,
                     };
                     await saveDisplayConfig(displayConfig);
-                    requestFooterRender?.();
+                    if (!signal.aborted) requestFooterRender?.();
                   },
                 ),
             );
           } else {
             // 非 TUI：循环 select 切换
-            while (true) {
+            while (!signal.aborted) {
               const options = allDisplayKeys.map(
                 (k) => `${displayConfig.items[k] ? "[✓]" : "[ ]"} ${DISPLAY_ITEM_NAMES[k]}  ${displayItemPreview(k, displayConfig)}`,
               );
               options.push("完成");
               const choice = await ctx.ui.select("选择要切换显示的项目", options);
-              if (!choice || choice === "完成") break;
+              if (!choice || choice === "完成" || signal.aborted) break;
               const idx = options.indexOf(choice);
               if (idx >= 0 && idx < allDisplayKeys.length) {
                 const key = allDisplayKeys[idx];
@@ -3309,7 +3351,7 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
             }
           }
         } else if (subChoice.startsWith("显示精度")) {
-          precisionMenu: while (true) {
+          precisionMenu: while (!signal.aborted) {
             const P = displayConfig.precision;
             const pChoice = await ctx.ui.select("显示精度（各部分独立设置）", [
               "上下文百分比    当前 " + P.contextPercent + " 位",
@@ -3320,13 +3362,15 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
               "会话花费金额    当前 " + P.costAmount + " 位",
               "套餐余额金额    当前 " + P.balanceAmount + " 位",
             ]);
-            if (!pChoice) break precisionMenu;
+            if (!pChoice || signal.aborted) break precisionMenu;
             const apply = async <K extends keyof PrecisionConfig>(key: K, value: PrecisionConfig[K]) => {
+              if (signal.aborted) return;
               displayConfig = { ...displayConfig, precision: { ...displayConfig.precision, [key]: value } };
               await saveDisplayConfig(displayConfig);
+              if (signal.aborted) return;
               // 套餐段的 display 是已格式化的字符串，需重新格式化（缓存命中不重发请求）
               await refreshQuotaOnce(ctx);
-              requestFooterRender?.();
+              if (!signal.aborted) requestFooterRender?.();
             };
             /** 0/1/2 位选择，示例值随选项实时展示 */
             const pickDigits = async (title: string, sample: (d: number) => string) => {
@@ -3370,26 +3414,31 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
           }
         } else if (subChoice.startsWith("上下文样式")) {
           await pickStyleOption(ctx, "上下文样式", CONTEXT_STYLE_ITEMS, displayConfig.contextStyle, async (v) => {
+            if (signal.aborted) return;
             displayConfig = { ...displayConfig, contextStyle: v };
             await saveDisplayConfig(displayConfig);
             requestFooterRender?.();
           });
         } else if (subChoice.startsWith("速率样式")) {
           await pickStyleOption(ctx, "速率样式", SPEED_STYLE_ITEMS, displayConfig.speedStyle, async (v) => {
+            if (signal.aborted) return;
             displayConfig = { ...displayConfig, speedStyle: v };
             await saveDisplayConfig(displayConfig);
             requestFooterRender?.();
           });
         } else if (subChoice.startsWith("套餐样式")) {
           await pickStyleOption(ctx, "套餐样式", QUOTA_STYLE_ITEMS, displayConfig.quotaStyle, async (v) => {
+            if (signal.aborted) return;
             displayConfig = { ...displayConfig, quotaStyle: v };
             await saveDisplayConfig(displayConfig);
+            if (signal.aborted) return;
             // 缓存数据重新格式化即可，不必重新请求接口
             await refreshQuotaOnce(ctx);
-            requestFooterRender?.();
+            if (!signal.aborted) requestFooterRender?.();
           });
         } else if (subChoice.startsWith("查询间隔")) {
           const input = await ctx.ui.input("输入刷新间隔（秒）", String(tokenConfig?.ttl || 60));
+          if (signal.aborted) return;
           if (input) {
             const sec = parseInt(input, 10);
             if (Number.isNaN(sec) || sec < 10) {
@@ -3399,20 +3448,15 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
                 ? { ...tokenConfig, ttl: sec }
                 : { ...DEFAULT_TOKEN_CONFIG, ttl: sec };
               await saveTokenConfig(tokenConfig);
-              if (quotaTimerId) clearInterval(quotaTimerId);
-              quotaTimerId = setInterval(async () => {
-                if (!sessionActive) return;
-                try {
-                  await refreshQuotaOnce(ctx);
-                } catch { /* ctx 已失效（session 被替换），忽略 */ }
-                requestFooterRender?.();
-              }, sec * 1000);
+              if (signal.aborted) return;
+              restartQuotaTimer?.();
               ctx.ui.notify("查询间隔已设为 " + sec + " 秒", "info");
             }
           }
         } else if (subChoice.startsWith("查询超时")) {
           const curSec = Math.round((tokenConfig?.quotaTimeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS) / 1000);
           const input = await ctx.ui.input("输入配额查询超时（秒）", String(curSec));
+          if (signal.aborted) return;
           if (input) {
             const sec = parseInt(input, 10);
             if (Number.isNaN(sec) || sec < 1 || sec > 120) {
@@ -3424,17 +3468,19 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
                 quotaTimeoutMs: sec * 1000,
               };
               await saveTokenConfig(tokenConfig);
+              if (signal.aborted) return;
               ctx.ui.notify("查询超时已设为 " + sec + " 秒", "info");
               // 立即用新超时跑一次，便于当场确认是否生效
               await refreshQuotaOnce(ctx, true);
-              requestFooterRender?.();
+              if (!signal.aborted) requestFooterRender?.();
             }
           }
         } else if (subChoice === "恢复默认") {
           const ok = await ctx.ui.confirm("恢复默认", "显示项、精度、样式全部恢复默认？");
-          if (ok) {
+          if (ok && !signal.aborted) {
             displayConfig = normalizeDisplayConfig({});
             await saveDisplayConfig(displayConfig);
+            if (signal.aborted) return;
             requestFooterRender?.();
             ctx.ui.notify("已恢复默认显示配置", "info");
           }
@@ -3486,9 +3532,9 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
           ctx.ui.notify("用法: /stats models [from] [to]（YYYY-MM-DD）", "warning");
         }
       } else if (arg === "html" || arg === "web" || arg === "report") {
-        await showHtmlReport(ctx, pi);
+        await showHtmlReport(ctx, pi, signal);
       } else if (arg === "clear" || arg === "purge") {
-        await purgeData(ctx, pi);
+        await purgeData(ctx, pi, signal);
         return;
       } else if (arg === "month") {
         await showMonth(getMonthStr(), ctx, pi);
@@ -3520,6 +3566,6 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
       }
       return;
       }
-    },
+    }),
   });
 }
