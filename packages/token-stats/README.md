@@ -107,8 +107,11 @@ pi install npm:@liziy/token-stats
 | DeepSeek | `deepseek-cn` / `deepseek` | `DEEPSEEK_API_KEY` |
 | mimo（小米） | `mimo` | 浏览器登录（见下） |
 | Command Code (GO 套餐) | `commandcodego` | pi `/login` 登录 |
+| GPT（Codex 订阅） | `openai-codex` | pi `/login` 登录 OpenAI Codex |
 
-凭据读取顺序：环境变量 > `~/.pi/agent/auth.json` 中当前 provider 的 `key` / OAuth `access`。
+一般套餐的凭据读取顺序：环境变量 > `~/.pi/agent/auth.json` 中当前 provider 的 `key` / OAuth `access`。
+
+**GPT（Codex 订阅）**：登录后切换到 `openai-codex` 模型，运行 `/stats plan` 选择该套餐。状态栏显示 OpenAI 返回的 5 小时和 7 天剩余额度与重置倒计时；未返回的窗口显示 `—`。普通 OpenAI API Key 和第三方模型代理不适用。若额度查询超时，请在 `~/.pi/agent/settings.json` 中配置或检查 `httpProxy`，然后重启 Pi。
 
 **mimo 特殊**：没有 API Key，凭据从控制台网页读取。首次启用会弹出 Chrome 窗口，在窗口内扫码登录即可，扩展自动读取 Cookie 并优雅关闭窗口。登录一次后凭据保留约 30 天，此后续期静默完成，不再弹窗。需本机有 Chrome / Edge / Chromium。
 
@@ -148,6 +151,7 @@ pi install npm:@liziy/token-stats
 
 ## 版本历史
 
+- **v1.10.0** — 新增 OpenAI Codex 订阅额度统计，状态栏显示 5 小时和 7 天的剩余百分比及重置倒计时；查询超时时提示配置 Pi 代理。
 - **v1.9.4** — 修复部分 provider 的总 token 翻倍（input 已含缓存时口径判定错，缓存被重复相加）
 - **v1.9.3** — 套餐配额查询超时默认改为 15 秒，并新增「查询超时」配置项（1-120 秒）
 - **v1.9.2** — 修复状态栏缓存命中率恒为约 50%（provider 返回的 input 已含缓存时未归一化）

@@ -50,6 +50,8 @@ export interface TokenPlan {
   name: string;
   matchProviders: string[];
   apiKeyEnv: string;
+  /** 仅适用 matchProviders，凭据交给 Pi 的 OAuth 流程读取与续期。 */
+  requiresOAuth?: boolean;
   /** 凭据来自登录态（网页登录 Cookie 等），而非环境变量 API key。 */
   needsLogin?: boolean;
   /** 登录态套餐的凭据读取（各套餐自备，如读 cookie 文件）；空则视为无凭据。 */
@@ -77,8 +79,8 @@ export function quotaColor(intervalRemaining: number, weeklyRemaining: number): 
 }
 
 export function formatTokenPlanDisplay(
-  intervalRemaining: number,
-  weeklyRemaining: number,
+  intervalRemaining: number | null,
+  weeklyRemaining: number | null,
   intervalResetMs?: number | null,
   weeklyResetMs?: number | null,
   style: QuotaStyle = "with-clock-7d",
@@ -86,7 +88,7 @@ export function formatTokenPlanDisplay(
   /** 月度余额（with-balance 样式用）；null/undefined 或 0 时该段整段省略 */
   balance?: { amount: number; digits: number } | null,
 ): string {
-  const pct = (value: number) => formatPercent(value, percentDigits);
+  const pct = (value: number | null) => value === null ? "—" : formatPercent(value, percentDigits);
   /** 余额前缀：仅 with-balance 且金额为正时显示 */
   const balancePrefix = (): string =>
     balance && balance.amount > 0 ? `${formatAmount(balance.amount, balance.digits, "$")} ` : "";

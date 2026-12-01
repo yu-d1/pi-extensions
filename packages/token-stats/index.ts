@@ -291,6 +291,7 @@ interface QuotaDisplayState {
 type QuotaError =
   | { kind: "no_plan" }
   | { kind: "key_missing"; envVar: string; provider: string }
+  | { kind: "oauth_missing"; provider: string }
   | { kind: "api_error"; message: string }
   | { kind: "network_error"; message: string }
   | { kind: "no_data" };
@@ -1295,7 +1296,7 @@ async function pickStyleOption<T extends string>(
  * 非 TUI 环境退回 select。返回 null = 用户取消。
  */
 async function pickQuotaPlan(ctx: ExtensionContext, provider: string): Promise<string | null> {
-  const options = ["关闭", ...BUILTIN_PLANS.map((p) => p.name)];
+  const options = ["关闭", ...BUILTIN_PLANS.filter((p) => supportsPlanProvider(p, provider)).map((p) => p.name)];
   if (ctx.mode === "tui" && typeof ctx.ui?.custom === "function") {
     const entries: ToggleEntry[] = options.map((name) => ({ id: name, primary: name }));
     const ids = await ctx.ui.custom<string[] | null>(
@@ -1809,13 +1810,16 @@ async function writeQuotaCache(cache: QuotaCache) {
 
 // ── 匹配逻辑 ───────────────────────────────────────────
 
+function supportsPlanProvider(plan: TokenPlan, provider: string): boolean {
+  return !plan.requiresOAuth || plan.matchProviders.includes(provider);
+}
+
 function resolveActivePlan(provider?: string): TokenPlan | null {
   if (!tokenConfig || !provider) return null;
-  // 套餐必须按当前 provider 显式选择；保留 matchProviders 仅用于旧配置兼容，
-  // 不再根据 provider 名称自动推断，避免误匹配或绕过用户明确关闭的配置。
+  // 套餐必须按当前 provider 显式选择，不按 provider 名称自动推断。
   const planId = tokenConfig.providerPlans[provider];
   if (!planId) return null;
-  return BUILTIN_PLANS.find((p) => p.id === planId) ?? null;
+  return BUILTIN_PLANS.find((p) => p.id === planId && supportsPlanProvider(p, provider)) ?? null;
 }
 
 function readAuthEntry(providerId: string): any | null {
@@ -1931,10 +1935,12 @@ function buildErrorState(
   let display = "无数据";
   if (error.kind === "key_missing") {
     display = `❌ ${error.envVar} 未设置`;
+  } else if (error.kind === "oauth_missing") {
+    display = "❌ 请用 /login 登录";
   } else if (error.kind === "api_error") {
     display = `❌ ${truncateText(error.message, 24)}`;
   } else if (error.kind === "network_error") {
-    display = `❌ 网络/超时`;
+    display = planId === "openai-codex" ? "❌ 网络/超时，请配置 Pi 代理" : "❌ 网络/超时";
   } else if (error.kind === "no_data") {
     display = "无数据";
   } else if (error.kind === "no_plan") {
@@ -1967,10 +1973,14 @@ function formatQuotaError(state: QuotaDisplayState | null | undefined): string {
       return "该 provider 未配置套餐";
     case "key_missing":
       return `未设置环境变量 ${e.envVar} 或 ~/.pi/agent/auth.json 中 ${e.provider} 的 key 字段`;
+    case "oauth_missing":
+      return `无法获取 ${e.provider} 的 OAuth 凭据，请用 /login 登录`;
     case "api_error":
       return `API 返回错误: ${e.message}`;
     case "network_error":
-      return `网络/超时: ${e.message}`;
+      return state.planId === "openai-codex"
+        ? `网络/超时：${e.message}。请在 ~/.pi/agent/settings.json 中配置或检查 httpProxy，然后重启 Pi。`
+        : `网络/超时: ${e.message}`;
     case "no_data":
       return "接口返回无数据";
   }
@@ -1990,7 +2000,8 @@ async function refreshQuota(ctx: ExtensionContext, force = false): Promise<void>
   // Chrome 窗口，用户刚要登录就被下一轮 kill 掉。
   // 退避只由用户显式操作（启用/切换套餐 → forceRefreshQuota）清除。
 
-  const curProvider = ctx.model?.provider;
+  const model = ctx.model;
+  const curProvider = model?.provider;
   if (!curProvider) return; // provider 缺失：不显示
 
   // 2. 解析 plan
@@ -2002,28 +2013,28 @@ async function refreshQuota(ctx: ExtensionContext, force = false): Promise<void>
     return;
   }
 
-  // 2.5 OAuth 凭证可能已过期（pi 惰性刷新，仅在真正发起模型调用时才刷新并
-  //     回写 auth.json），启动时立即查配额会必败 401。先自行用 refresh_token
-  //     刷新；刷新失败仍过期时不发请求，改用缓存（无缓存则静默隐藏）。
-  const authEntry = curProvider ? readAuthEntry(curProvider) : null;
+  // 2.5 旧套餐仍走原有凭据流程；OAuth 专用套餐由 Pi 读取并续期。
+  const authEntry = plan.requiresOAuth ? null : readAuthEntry(curProvider);
   let freshAccess: string | null = null;
   let oauthExpired = false;
   if (authEntry?.type === "oauth"
     && typeof authEntry.expires === "number"
-    && Date.now() >= authEntry.expires - 60_000 && curProvider) {
+    && Date.now() >= authEntry.expires - 60_000) {
     freshAccess = await ensureFreshOAuth(curProvider, authEntry);
     const mem = freshAccess ? refreshedOAuthAccess.get(curProvider) : null;
     oauthExpired = !mem || Date.now() >= mem.expires - 60_000;
   }
 
   // 3. 解析 key
-  const key = freshAccess ?? resolveApiKey(plan, curProvider);
+  const key = plan.requiresOAuth
+    ? (model && ctx.modelRegistry.isUsingOAuth(model)
+      ? await ctx.modelRegistry.getApiKeyForProvider(curProvider)
+      : null)
+    : freshAccess ?? resolveApiKey(plan, curProvider);
   if (!key && !plan.needsLogin) {
-    quotaState = buildErrorState(curProvider, plan.id, {
-      kind: "key_missing",
-      envVar: plan.apiKeyEnv || "API_KEY",
-      provider: curProvider,
-    });
+    quotaState = buildErrorState(curProvider, plan.id, plan.requiresOAuth
+      ? { kind: "oauth_missing", provider: curProvider }
+      : { kind: "key_missing", envVar: plan.apiKeyEnv || "API_KEY", provider: curProvider });
     return;
   }
   // 登录态套餐即使没有凭据也要往下走：它的 fetchQuota 会自行静默续期
