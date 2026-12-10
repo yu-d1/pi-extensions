@@ -1,0 +1,44 @@
+{
+  "name": "@liziy/cdp-browser",
+  "version": "0.1.0",
+  "description": "基于 Playwright 连接 CDP 远程/本地浏览器的 Pi 扩展 —— 支持插件/工具开关、远程 CDP 地址、本机内网映射、标签页隔离及 VNC 实时预览日志",
+  "keywords": [
+    "pi-extension",
+    "pi-package",
+    "playwright",
+    "cdp",
+    "browser",
+    "vnc",
+    "automation"
+  ],
+  "license": "MIT",
+  "main": "index.ts",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "dependencies": {
+    "playwright-core": "^1.52.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yu-d1/pi-extensions.git",
+    "directory": "packages/cdp-browser"
+  },
+  "homepage": "https://github.com/yu-d1/pi-extensions/tree/main/packages/cdp-browser#readme",
+  "bugs": {
+    "url": "https://github.com/yu-d1/pi-extensions/issues"
+  },
+  "author": "liziy",
+  "files": [
+    "index.ts",
+    "src/",
+    "README.md"
+  ]
+}

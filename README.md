@@ -13,6 +13,7 @@ Pi 扩展 monorepo — 由 [@liziy](https://www.npmjs.com/~liziy) 维护。
 | [@liziy/ssh-manager](./packages/ssh-manager) | SSH 连接管理扩展 — 添加/编辑/删除 SSH 配置，选择后显示连接信息和 ssh config 片段 |
 | [@liziy/model-provider](./packages/model-provider) | 统一模型供应商管理扩展 — 内置 MiniMax Local，支持 OpenAI、Responses、Claude 兼容供应商 |
 | [@liziy/toolkit](./packages/toolkit) | 自用定制插件合集 — 基于社区原插件精简改写，统一通过 `/toolkit` 管理 Ponytail、Todo 面板与提问对话框 |
+| [@liziy/cdp-browser](./packages/cdp-browser) | Playwright CDP 浏览器扩展 — 支持远程/本地 CDP 连接、跨机内网地址映射、VNC 实时预览日志与单工具开关 |
 
 ## 安装
 
@@ -26,6 +27,7 @@ pi install npm:@liziy/plugin-manager
 pi install npm:@liziy/ssh-manager
 pi install npm:@liziy/model-provider
 pi install npm:@liziy/toolkit
+pi install npm:@liziy/cdp-browser
 ```
 
 ## 开发
@@ -52,7 +54,8 @@ pi-extensions/
 │   ├── plugin-manager/
 │   ├── ssh-manager/
 │   ├── model-provider/
-│   └── toolkit/
+│   ├── toolkit/
+│   └── cdp-browser/
 ├── pnpm-workspace.yaml
 ├── package.json
 ├── .gitignore
