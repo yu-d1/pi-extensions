@@ -1,304 +1,228 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { FoldConfig } from "./config.js";
+import { REASONING_OPTIONS, type FoldConfig } from "./config.js";
 import type { BatchPlan, Candidates, FoldRange } from "./fold.js";
 import {
-  buildConsolidatePrompt,
-  buildFoldPrompt,
-  buildSplitPrompt,
-  buildSummaryHeader,
-  parseSplitResponse,
-  serializeRange,
+  buildConsolidatePrompt, buildFoldPrompt, buildSplitPrompt, buildSummaryHeader,
+  neutralize, parseSplitResponse, renderEntry, serializeRange,
 } from "./prompt.js";
+import type { FoldRecord } from "./state.js";
 import { estimateTokensFromSummary } from "./tokens.js";
 
-/** 摘要请求总超时，避免后台任务一直挂着 */
-const SUMMARY_TIMEOUT_MS = 90_000;
-/** 切分只看用户原话，响应应该很快 */
-const SPLIT_TIMEOUT_MS = 30_000;
+const SUMMARY_TIMEOUT_MS = 180_000;
+const SPLIT_TIMEOUT_MS = 60_000;
+type Model = NonNullable<ExtensionContext["model"]>;
 
-export interface SummaryResult {
-  /** 摘要正文，未加头部 */
-  summary: string;
-  /** 加了块头部的完整文本，直接写进头条目 */
-  header: string;
-  /** 摘要占用的 token 估算 */
-  tokensAfter: number;
-}
-/** 块 id 必须在摘要生成前确定，头部一次性拼好，不做事后替换 */
-export interface SummarizeInput {
-  blockId: string;
-  branch: SessionEntry[];
-  range: FoldRange;
-  signal?: AbortSignal;
-  /** 本批主题，用作摘要侧重点与摘要头 */
-  topic?: string;
-  /** 当前会话的思考等级，与对话保持一致，不另外指定 */
-  reasoning?: string;
-  /**
-   * 合并折叠时传入旧摘要。
-   *
-   * 旧摘要的原文已经不可见，只有并进新摘要才能保住那部分信息。
-   */
-  previousSummary?: string;
-  /** 本次折叠总共覆盖多少条原文（合并时要算上旧块），用于摘要头 */
-  totalEntryCount?: number;
-  /** 折叠设置，决定用哪个模型、思考等级多强 */
+interface RequestOptions {
   config: FoldConfig;
+  reasoning?: string;
+  signal: AbortSignal;
+  scale: number;
 }
 
-export class SummarizeError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "SummarizeError";
+function resolveCandidates(ctx: ExtensionContext, options: RequestOptions) {
+  const picked: Array<{ model: Model; level?: string }> = [];
+  for (const ref of options.config.foldModels) {
+    const model = ctx.modelRegistry.find(ref.provider, ref.modelId);
+    if (model && ctx.modelRegistry.hasConfiguredAuth(model)) picked.push({ model, level: ref.reasoning });
   }
-}
-
-function extractText(message: unknown): string {
-  if (message === null || typeof message !== "object") return "";
-  const m = message as Record<string, unknown>;
-  const content = m.content;
-
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-
-  const parts: string[] = [];
-  for (const block of content) {
-    if (block === null || typeof block !== "object") continue;
-    const b = block as Record<string, unknown>;
-    // 只取正文，忽略 thinking 块
-    if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
-  }
-  return parts.join("\n").trim();
-}
-
-function withTimeout(signal: AbortSignal | undefined, ms: number): AbortSignal {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("摘要请求超时")), ms);
-  // 允许被外部 signal 取消
-  if (signal !== undefined) {
-    if (signal.aborted) controller.abort(signal.reason);
-    else signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
-  }
-  // 让 timer 不拖住进程退出
-  const clear = () => clearTimeout(timer);
-  controller.signal.addEventListener("abort", clear, { once: true });
-  return controller.signal;
-}
-
-/**
- * 组装请求选项。
- *
- * 不设 maxTokens：交给模型自身的输出上限，与 pi 原生压缩的做法一致
- * （pi 源码：summaries use the model's output limit）。人为压低预算会让
- * 正文被思维链挤空而导致摘要残缺。
- *
- * reasoning 只在模型确实支持且等级不是 off 时传入。pi-ai 内部会把
- * "off" 直接转成 undefined，传了等于放弃控制，上游反而按默认最高强度思考。
- */
-function requestOptions(model: unknown, level: string | undefined, signal: AbortSignal): Record<string, unknown> {
-  const options: Record<string, unknown> = { signal };
-  const supportsReasoning = (model as { reasoning?: boolean } | undefined)?.reasoning === true;
-  if (supportsReasoning && level !== undefined && level !== "off") options.reasoning = level;
-  return options;
-}
-
-/**
- * 折叠请求的候选模型：按配置的顺序降级。
- *
- * 配置为空就跟随当前会话；配置里的模型可能已被卸载或凭据失效，
- * 这些也一并跳过。全都不用时退回会话模型，至少还能跑。
- */
-export function resolveCandidates(
-  ctx: ExtensionContext,
-  config: FoldConfig,
-): Array<{ model: unknown; reasoning: string | undefined }> {
-  if (config.foldModels.length === 0) return [{ model: ctx.model, reasoning: undefined }];
-
-  const registry = ctx.modelRegistry as unknown as {
-    find?: (provider: string, modelId: string) => unknown;
-    hasConfiguredAuth?: (model: unknown) => boolean;
-  };
-
-  const picked: Array<{ model: unknown; reasoning: string | undefined }> = [];
-  for (const ref of config.foldModels) {
-    const model = registry.find?.(ref.provider, ref.modelId);
-    if (model === undefined) continue;
-    if (registry.hasConfiguredAuth !== undefined && !registry.hasConfiguredAuth(model)) continue;
-    picked.push({ model, reasoning: ref.reasoning });
-  }
-
-  if (picked.length === 0) return [{ model: ctx.model, reasoning: undefined }];
+  if (!picked.length && ctx.model) picked.push({ model: ctx.model, level: options.reasoning });
+  if (!picked.length) throw new Error("没有可用的折叠模型");
   return picked;
 }
 
-/**
- * 沿候选链发一次请求，前一个跑不通就换下一个。
- *
- * 降级只在链内发生：同一个模型不会重试，避免在限流时反复撞同一个口。
- * 全部失败才抛错，由调用方决定是记一次失败还是退回兑底。
- */
-async function completeWithFallback(
-  ctx: ExtensionContext,
-  config: FoldConfig,
-  prompt: string,
-  reasoning: string | undefined,
-  signal: AbortSignal,
-): Promise<unknown> {
-  const candidates = resolveCandidates(ctx, config);
-  let lastError: unknown;
-  let attempted = false;
+function inputLimit(model: Model): number {
+  const window = model.contextWindow;
+  if (!window || window <= 0) return 0;
+  const reserve = Math.min(model.maxTokens || window, Math.ceil(window / 4), 16_000);
+  return Math.max(0, window - reserve - 256);
+}
 
-  for (const candidate of candidates) {
-    if (signal.aborted) break;
-    if (candidate.model === undefined) continue;
-    attempted = true;
-    try {
-      return await ctx.modelRegistry.complete(
-        candidate.model as Parameters<typeof ctx.modelRegistry.complete>[0],
-        { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
-        requestOptions(candidate.model, candidate.reasoning ?? reasoning, signal) as Parameters<
-          typeof ctx.modelRegistry.complete
-        >[2],
-      );
-    } catch (error) {
-      lastError = error;
+function measure(text: string, scale: number): number {
+  return Math.ceil(estimateTokensFromSummary(text) * scale);
+}
+
+/** 在主题边界内按最小可用窗口再次划分。单轮不拆，交给能容纳它的候选模型。 */
+export function fitBatches(
+  ctx: ExtensionContext,
+  options: RequestOptions,
+  branch: SessionEntry[],
+  candidates: Candidates,
+  plans: BatchPlan[],
+): BatchPlan[] {
+  const limits = resolveCandidates(ctx, options).map(({ model }) => inputLimit(model)).filter((n) => n > 0);
+  if (!limits.length) throw new Error("折叠模型没有可用的上下文窗口");
+  const limit = Math.min(...limits);
+  const byId = new Map(branch.map((entry) => [entry.id, entry]));
+  const sizes = candidates.turns.map((turn) => {
+    let size = 0;
+    for (const id of turn.entryIds) {
+      const entry = byId.get(id);
+      const text = entry && renderEntry(entry);
+      if (text) size += measure(neutralize(text) + "\n\n", options.scale);
+    }
+    return size;
+  });
+  const result: BatchPlan[] = [];
+  for (const plan of plans) {
+    const overhead = buildFoldPrompt({
+      serialized: "", messageCount: branch.length, tokensInRange: candidates.totalTokens, focus: plan.topic,
+    });
+    const budget = limit - measure(overhead, options.scale);
+    let from = plan.from;
+    let size = 0;
+    for (let i = from; i <= plan.to; i++) {
+      if (i > from && size + sizes[i - 1] > budget) {
+        result.push({ ...plan, from, to: i - 1 });
+        from = i;
+        size = 0;
+      }
+      size += sizes[i - 1];
+    }
+    result.push({ ...plan, from });
+  }
+  return result;
+}
+
+/** 每个候选独立超时。外部取消终止整条链；超时只淘汰本次候选。 */
+async function request(
+  ctx: ExtensionContext, model: Model, level: string | undefined, prompt: string,
+  parent: AbortSignal, timeout: number,
+): Promise<string> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort(parent.reason);
+  parent.throwIfAborted();
+  parent.addEventListener("abort", cancel, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error("请求超时")), timeout);
+  const signal = controller.signal;
+  try {
+    const reasoning = REASONING_OPTIONS.find((v) => v === level);
+    const stream = ctx.modelRegistry.streamSimple(model, {
+      messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+    }, {
+      signal,
+      reasoning: model.reasoning && reasoning !== "off" ? reasoning : undefined,
+    });
+    const result = await Promise.race([
+      stream.result(),
+      new Promise<never>((_, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }),
+    ]);
+    signal.throwIfAborted();
+    // pi 会把鉴权、网络等错误作为普通的最终消息返回，正文可能只有一部分。
+    if (result.stopReason !== "stop") {
+      throw new Error(result.errorMessage || "响应未正常结束：" + result.stopReason);
+    }
+    const text = result.content.flatMap((b) => b.type === "text" ? [b.text] : []).join("\n").trim();
+    if (!text) throw new Error("模型返回空正文");
+    return text;
+  } finally {
+    clearTimeout(timer);
+    parent.removeEventListener("abort", cancel);
+  }
+}
+
+const RETRY_DELAYS_MS = [1_500, 4_000];
+const TRANSIENT_ERROR_RE = /\b(429|502|503|504)\b|rate.?limit|overloaded|temporarily unavailable|no healthy account|try again/i;
+
+function isTransientError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return TRANSIENT_ERROR_RE.test(msg);
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function completeWithFallback<T>(
+  ctx: ExtensionContext, options: RequestOptions, prompt: string,
+  validate: (text: string) => T, timeout = SUMMARY_TIMEOUT_MS,
+): Promise<T> {
+  const errors: string[] = [];
+  const tokens = measure(prompt, options.scale);
+  for (const { model, level } of resolveCandidates(ctx, options)) {
+    options.signal.throwIfAborted();
+    const label = model.provider + "/" + model.id;
+    if (tokens > inputLimit(model)) {
+      errors.push(label + " 输入约 " + tokens + "，超过可用窗口 " + inputLimit(model));
+      continue;
+    }
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+      try {
+        const text = await request(ctx, model, level, prompt, options.signal, timeout);
+        return validate(text);
+      } catch (error) {
+        options.signal.throwIfAborted();
+        if (attempt < RETRY_DELAYS_MS.length && isTransientError(error)) {
+          const jitter = Math.floor(Math.random() * 1_000);
+          await sleepWithAbort(RETRY_DELAYS_MS[attempt] + jitter, options.signal);
+          continue;
+        }
+        errors.push(label + "：" + (error instanceof Error ? error.message : String(error)));
+        break;
+      }
     }
   }
-
-  if (!attempted) throw new SummarizeError("当前没有可用模型");
-  throw lastError ?? new SummarizeError("所有折叠模型都不可用");
+  throw new Error(errors.join("；"));
 }
 
-/**
- * 调用折叠模型生成摘要。
- *
- * 思考等级优先用模型配置里的值，未配置则跟随当前会话。
- */
-export async function summarizeRange(
-  ctx: ExtensionContext,
-  input: SummarizeInput,
-): Promise<SummaryResult> {
-  const { blockId, branch, range, signal: externalSignal, topic, reasoning, previousSummary, config } = input;
-  if (ctx.model === undefined) throw new SummarizeError("当前没有可用模型");
+export function splitCandidates(ctx: ExtensionContext, input: RequestOptions & { candidates: Candidates }) {
+  const prompt = buildSplitPrompt(input.candidates);
+  return completeWithFallback(ctx, input, prompt, parseSplitResponse, SPLIT_TIMEOUT_MS);
+}
 
+function makeRecord(
+  blockId: string, range: FoldRange, summary: string, previousSize: number, topic?: string, merged = false,
+): FoldRecord {
+  if (summary.length < 30) throw new Error("摘要过短");
+  const header = buildSummaryHeader(blockId, range.entryIds.length, summary, topic);
+  const tokensAfter = estimateTokensFromSummary(header);
+  if (tokensAfter >= previousSize) throw new Error("摘要未节省空间，保留原内容");
+  return { ...range, blockId, topic, summary, tokensAfter, merged, createdAt: Date.now() };
+}
+
+/** 确定入列后再绑定正式块编号并刷新摘要头估算，避免失败任务浪费编号。 */
+export function assignBlockId(record: FoldRecord, blockId: string): FoldRecord {
+  const header = buildSummaryHeader(blockId, record.entryIds.length, record.summary, record.topic);
+  return { ...record, blockId, tokensAfter: estimateTokensFromSummary(header) };
+}
+
+export function summarizeRange(ctx: ExtensionContext, input: RequestOptions & {
+  blockId: string; branch: SessionEntry[]; range: FoldRange; topic: string;
+}): Promise<FoldRecord> {
+  const { blockId, branch, range, topic } = input;
   const serialized = serializeRange(branch, range.entryIds);
-  if (serialized.trim().length === 0) throw new SummarizeError("区间内没有可摘要的文本");
-
+  if (!serialized.trim()) throw new Error("区间没有可摘要的文本");
   const prompt = buildFoldPrompt({
-    serialized,
-    messageCount: range.entryIds.length,
-    tokensInRange: range.tokensBefore,
-    focus: topic,
-    previousSummary,
+    serialized, messageCount: range.entryIds.length, tokensInRange: range.tokensBefore, focus: topic,
   });
-
-  const signal = withTimeout(externalSignal, SUMMARY_TIMEOUT_MS);
-
-  let raw: unknown;
-  try {
-    raw = await completeWithFallback(ctx, config, prompt, reasoning, signal);
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    throw new SummarizeError(`摘要请求失败: ${msg}`);
-  }
-
-  if (signal.aborted) throw new SummarizeError("摘要请求已取消");
-
-  // 不完整的结果不能当摘要用：截断说明输出上限不够，继续写进上下文会丢信息
-  if ((raw as { stopReason?: string } | undefined)?.stopReason === "length") {
-    throw new SummarizeError("摘要不完整（被输出上限截断）");
-  }
-
-  const summary = extractText(raw);
-  if (summary.length === 0) throw new SummarizeError("模型返回的摘要为空");
-  if (summary.length < 30) throw new SummarizeError("模型返回的摘要过短");
-
-  const tokensAfter = estimateTokensFromSummary(summary);
-  const header = buildSummaryHeader(blockId, input.totalEntryCount ?? range.entryIds.length, summary, topic);
-
-  return { summary, header, tokensAfter };
-}
-export interface SplitInput {
-  candidates: Candidates;
-  signal?: AbortSignal;
-  /** 当前会话的思考等级，与摘要请求保持一致 */
-  reasoning?: string;
-  /** 折叠设置，决定用哪个模型 */
-  config: FoldConfig;
+  return completeWithFallback(ctx, input, prompt,
+    (summary) => makeRecord(blockId, range, summary, range.tokensBefore, topic || undefined));
 }
 
-/**
- * 让模型决定候选区间怎么切成几批。
- *
- * 失败（网络、解析、超时）一律抛出，由调用方退化为按轮次均分。
- */
-export async function splitCandidates(ctx: ExtensionContext, input: SplitInput): Promise<BatchPlan[]> {
-  if (ctx.model === undefined) throw new SummarizeError("当前没有可用模型");
-
-  const prompt = buildSplitPrompt({
-    turns: input.candidates.turns.map((turn) => ({ index: turn.index, userText: turn.userText })),
-    totalTokens: input.candidates.totalTokens,
-  });
-
-  const signal = withTimeout(input.signal, SPLIT_TIMEOUT_MS);
-
-  let raw: unknown;
-  try {
-    raw = await completeWithFallback(ctx, input.config, prompt, input.reasoning, signal);
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    throw new SummarizeError(`切分请求失败: ${msg}`);
-  }
-
-  if (signal.aborted) throw new SummarizeError("切分请求已取消");
-
-  if ((raw as { stopReason?: string } | undefined)?.stopReason === "length") {
-    throw new SummarizeError("切分方案不完整（被输出上限截断）");
-  }
-
-  const text = extractText(raw);
-  if (text.length === 0) throw new SummarizeError("模型返回的切分方案为空");
-
-  try {
-    return parseSplitResponse(text);
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    throw new SummarizeError(`切分方案无法解析: ${msg}`);
-  }
-}
-
-/**
- * 把已经积累的旧摘要压缩成一段。
- *
- * 它和本次各批摘要一起并发跑，所以会占用并发额度里的一格。
- * 失败返回 undefined，调用方退回使用旧摘要原文，不丢内容。
- */
-export async function mergeSummaries(
-  ctx: ExtensionContext,
-  input: { summaries: string[]; signal?: AbortSignal; reasoning?: string; config: FoldConfig },
-): Promise<string | undefined> {
-  if (ctx.model === undefined) return undefined;
-
-  const joined = input.summaries
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
-    .join("\n\n");
-  if (joined.length === 0) return undefined;
-
-  const prompt = buildConsolidatePrompt(joined);
-  const signal = withTimeout(input.signal, SUMMARY_TIMEOUT_MS);
-
-  let raw: unknown;
-  try {
-    raw = await completeWithFallback(ctx, input.config, prompt, input.reasoning, signal);
-  } catch {
-    return undefined;
-  }
-
-  if (signal.aborted) return undefined;
-  if ((raw as { stopReason?: string } | undefined)?.stopReason === "length") return undefined;
-
-  const summary = extractText(raw);
-  if (summary.length < 30) return undefined;
-  return summary;
+export function mergeSummaries(ctx: ExtensionContext, input: RequestOptions & {
+  records: FoldRecord[]; blockId: string; entryIds: string[];
+}): Promise<FoldRecord> {
+  const { records, blockId, entryIds } = input;
+  const prompt = buildConsolidatePrompt(records.map((r) => r.summary).join("\n\n"));
+  const range: FoldRange = {
+    headEntryId: records[0].headEntryId,
+    entryIds,
+    tokensBefore: records.reduce((sum, r) => sum + r.tokensBefore, 0),
+  };
+  const previousSize = records.reduce((sum, r) => sum + r.tokensAfter, 0);
+  return completeWithFallback(ctx, input, prompt,
+    (summary) => makeRecord(blockId, range, summary, previousSize, undefined, true));
 }

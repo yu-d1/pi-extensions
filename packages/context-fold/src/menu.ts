@@ -13,8 +13,7 @@ import {
   type FoldConfig,
   type FoldModelRef,
 } from "./config.js";
-import { startSummarize } from "./run.js";
-import type { FoldState } from "./state.js";
+import { cancelWork, type FoldState } from "./state.js";
 import { buildStatusText } from "./tools.js";
 
 const MENU_STATUS = "状态";
@@ -275,26 +274,26 @@ async function editSettings(ctx: ExtensionContext): Promise<void> {
   }
 
   saveConfig(next);
-  ctx.ui.notify(`设置已保存\n${configSummary(next).join("\n")}`, "success");
+  ctx.ui.notify("设置已保存\n" + configSummary(next).join("\n"), "info");
 }
 
 /** 手动触发一次折叠，绕过阈值判断 */
-async function foldNow(ctx: ExtensionContext, state: FoldState, level?: string): Promise<void> {
-  if (state.summarizing) {
+export async function foldNow(
+  ctx: ExtensionContext, state: FoldState, fold: (ctx: ExtensionContext) => boolean,
+): Promise<void> {
+  if (state.task) {
     ctx.ui.notify("摘要正在生成中，请稍候", "warning");
     return;
   }
-  if (state.pending !== undefined) {
-    ctx.ui.notify(`${state.pending.length} 块已生成，本轮结束时会自动生效`, "info");
+  if (state.pending) {
+    ctx.ui.notify("摘要已生成，将在下次请求使用并在可写边界生效", "info");
     return;
   }
-
-  const started = startSummarize(ctx, state, loadConfig(), undefined, undefined, level);
-  if (!started) {
-    ctx.ui.notify("没有可折叠的区间（需要至少两轮已完成的对话，且区间够大）", "warning");
+  if (!fold(ctx)) {
+    ctx.ui.notify("当前不可折叠：检查是否已启用、已暂停或没有足够的已完成轮次", "warning");
     return;
   }
-  ctx.ui.notify("开始折叠，摘要生成后会在本轮结束时生效", "info");
+  ctx.ui.notify("已开始生成摘要，将优先用于下一次请求，并在可写边界写入会话", "info");
 }
 
 export async function showMenu(ctx: ExtensionContext, state: FoldState): Promise<void> {
@@ -305,10 +304,16 @@ export async function showMenu(ctx: ExtensionContext, state: FoldState): Promise
     ctx.ui.notify(buildStatusText(state, ctx), "info");
   } else if (choice === MENU_SETTINGS) {
     await editSettings(ctx);
+    if (!loadConfig().enabled) {
+      cancelWork(state);
+      ctx.ui.setStatus("context-fold", undefined);
+    }
   }
 }
 
-export function registerMenu(pi: ExtensionAPI, state: FoldState): void {
+export function registerMenu(
+  pi: ExtensionAPI, state: FoldState, fold: (ctx: ExtensionContext) => boolean,
+): void {
   pi.registerCommand("fold", {
     description: "上下文折叠：查看状态、立即折叠、修改设置",
     handler: async (args, ctx) => {
@@ -328,20 +333,24 @@ export function registerMenu(pi: ExtensionAPI, state: FoldState): void {
         case "now":
         case "run":
         case "f":
-          await foldNow(ctx, state, typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined);
+          await foldNow(ctx, state, fold);
           return;
         case "config":
         case "settings":
         case "c": {
           ctx.ui.notify(configSummary(loadConfig()).join("\n"), "info");
           await editSettings(ctx);
+          if (!loadConfig().enabled) {
+            cancelWork(state);
+            ctx.ui.setStatus("context-fold", undefined);
+          }
           return;
         }
         case "reset": {
           const ok = await ctx.ui.confirm("恢复默认", "确定把折叠设置恢复为默认值？");
           if (!ok) return;
           saveConfig({ ...DEFAULT_CONFIG });
-          ctx.ui.notify(`已恢复默认设置\n${configSummary(DEFAULT_CONFIG).join("\n")}`, "success");
+          ctx.ui.notify("已恢复默认设置\n" + configSummary(DEFAULT_CONFIG).join("\n"), "info");
           return;
         }
         default:

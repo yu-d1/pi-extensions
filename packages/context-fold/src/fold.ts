@@ -1,6 +1,7 @@
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { MIN_HEADROOM_TOKENS, type FoldConfig } from "./config.js";
+import { buildSummaryHeader } from "./prompt.js";
 import type { FoldRecord } from "./state.js";
 
 /** 保留量下限：再少也不该把这些内容折掉 */
@@ -51,26 +52,14 @@ export type SkipReason =
   | "no-turns"
   | "no-completed-turns"
   | "nothing-beyond-protection"
-  | "range-too-small"
-  | "all-folded";
+  | "range-too-small";
 
 export interface PickResult {
   candidates?: Candidates;
   reason?: SkipReason;
 }
 
-function messageEntryId(entry: SessionEntry): string | undefined {
-  return entry.type === "message" ? entry.id : undefined;
-}
-
-/** 只统计真正进上下文的消息条目 */
-/**
- * 哪些条目参与折叠。
- *
- * 只取 user / assistant / toolResult 三种消息。system 消息虽然也是
- * type "message"，但 appendContextEdit 不接受它，折了会直接抛错。
- * custom_message 可以折但不在 turn 内（不占区间），保持原样不动。
- */
+/** 只处理 pi 允许编辑的对话消息。 */
 function isFoldable(entry: SessionEntry): boolean {
   if (entry.type !== "message") return false;
   const role = entry.message.role;
@@ -83,30 +72,17 @@ function entryTokens(entry: SessionEntry): number {
 }
 
 /**
- * 找出扫描起点：最后一条原生 compaction 之后。
- *
- * 被原生压缩盖住的条目已经不在上下文里了，再对它们做 context_edit 没有意义，
- * 而且 entryIds 会因为跨越压缩边界而失去连续性。
- */
-function scanStart(branch: SessionEntry[]): number {
-  for (let i = branch.length - 1; i >= 0; i--) {
-    if (branch[i].type === "compaction") return i + 1;
-  }
-  return 0;
-}
-
-/**
  * 按 user 消息切分 turn。
  *
  * 折叠边界只能落在 user 条目之前，这样 assistant(toolCall) 和 toolResult
  * 天然成组，不会出现孤儿结果导致协议报错。
  */
 export function splitTurns(branch: SessionEntry[]): Turn[] {
-  const start = scanStart(branch);
+  // 调用方传入 buildContextEntries()，包含原生压缩保留的消息。
   const turns: Turn[] = [];
   let current: Turn | undefined;
 
-  for (let i = start; i < branch.length; i++) {
+  for (let i = 0; i < branch.length; i++) {
     const entry = branch[i];
     if (!isFoldable(entry) || entry.type !== "message") continue;
 
@@ -130,8 +106,6 @@ export function splitTurns(branch: SessionEntry[]): Turn[] {
 
   if (current !== undefined) turns.push(current);
 
-  // 最后一个 turn 可能没跑完（当前正在进行的任务），不参与折叠，
-  // 但保留在列表里供调用方判断。
   return turns;
 }
 
@@ -141,8 +115,6 @@ export interface PickOptions {
   foldAtTokens: number;
   /** 已被折叠过的条目 id */
   folded: Set<string>;
-  /** 当前投影的真实 token，用于判断折完是否还有意义 */
-  currentTokens?: number;
   /** 真实 token / 本地估算的比值，用于把保留量换算成真实口径 */
   tokenScale?: number;
 }
@@ -161,7 +133,9 @@ export function pickRange(branch: SessionEntry[], options: PickOptions): PickRes
   // 可以一起参与折叠；但末尾还悬着 toolCall 时说明结果没回来，
   // 折掉会让 toolResult 变成孤儿，pi 直接报错，这种轮次必须整轮保留。
   const current = turns[turns.length - 1];
-  const candidates = isTurnComplete(branch, current) ? turns : turns.slice(0, -1);
+  const complete = isTurnComplete(branch, current) ? turns : turns.slice(0, -1);
+  // 不拆散工具调用和结果，也不将其他扩展已替换的原始内容重新发给摘要模型。
+  const candidates = complete.filter((turn) => !turn.entryIds.some((id) => options.folded.has(id)));
   if (candidates.length === 0) return { reason: "no-completed-turns" };
 
   // 保留量不能占满整个阈值，否则折完也省不下空间
@@ -173,85 +147,26 @@ export function pickRange(branch: SessionEntry[], options: PickOptions): PickRes
   // 中文多的会话里两者差 30% 以上，不换算会实际多留一大截
   const scale = options.tokenScale !== undefined && options.tokenScale > 0 ? options.tokenScale : 1;
 
-  // 从尾部往前累加「未被折叠」的量。
-  // 已折叠的条目在上下文里只剩摘要，不能再按原始大小占预算，
-  // 否则保留量会被虚高的数字填满，实际保留了远多于配置的量。
   let kept = 0;
   let cut = candidates.length;
-  for (let i = candidates.length - 1; i >= 0; i--) {
-    const live = liveTokensOf(candidates[i], options.folded);
-    if (live === 0) {
-      // 整轮已折叠过，既不占预算也不阻断向前推进
-      cut = i;
-      continue;
-    }
-    // 放不下就整轮保留，不再多带一轮（边界只能落在轮首）
-    if ((kept + live) * scale > keepBudget) {
-      // 一轮自己就超预算时（轮内不能切分），至少要保住它，
-      // 否则会把当前任务一起折掉；此外的轮全部可折。
-      if (kept === 0) {
-        cut = i;
-        break;
-      }
-      cut = i + 1;
-      break;
-    }
-    kept += live;
-    cut = i;
+  while (cut > 0) {
+    const tokens = candidates[cut - 1].tokens;
+    if (kept > 0 && (kept + tokens) * scale > keepBudget) break;
+    kept += tokens;
+    cut--;
   }
+  if (!cut) return { reason: "nothing-beyond-protection" };
 
-  // cut 到底说明全部都得保留，没有可折的部分
-  if (cut >= candidates.length) return { reason: "nothing-beyond-protection" };
-
-  // 防御：再对照一次 branch，确保交给 context_edit 的条目都能被编辑
-  const index = new Map(branch.map((entry) => [entry.id, entry]));
-  const picked: CandidateTurn[] = [];
-  let totalTokens = 0;
-
-  for (const turn of candidates.slice(0, cut)) {
-    const entryIds: string[] = [];
-    for (const id of turn.entryIds) {
-      if (options.folded.has(id)) continue;
-      const entry = index.get(id);
-      if (entry === undefined || !isFoldable(entry)) continue;
-      entryIds.push(id);
-    }
-    if (entryIds.length === 0) continue;
-
-    const foldedAll = entryIds.length < turn.entryIds.length;
-    picked.push({
-      index: picked.length + 1,
-      entryIds,
-      userText: firstUserText(branch, turn),
-      // 部分条目已被折叠过时，按比例折算这轮的实际 token
-      tokens: foldedAll ? Math.round((turn.tokens * entryIds.length) / turn.entryIds.length) : turn.tokens,
-    });
-    totalTokens += picked[picked.length - 1].tokens;
-  }
-
-  if (picked.length === 0) return { reason: "all-folded" };
-
-  // 区间太薄，白付一次摘要费用
-  if (totalTokens < options.config.minFoldTokens) return { reason: "range-too-small" };
-
-  // 折完还是接近阈值，说明保留量把预算占满了，这次折叠没意义。
-  // 基准用当前投影的真实 token：currentTokens 与 foldAtTokens 同口径。
-  if (options.currentTokens !== undefined) {
-    const savedAfter = options.currentTokens - totalTokens * scale;
-    if (savedAfter >= options.foldAtTokens) return { reason: "insufficient-headroom" };
-  }
-
+  const picked = candidates.slice(0, cut).map((turn, i) => ({
+    index: i + 1,
+    entryIds: turn.entryIds,
+    userText: firstUserText(branch, turn),
+    tokens: turn.tokens,
+  }));
+  const totalTokens = picked.reduce((sum, turn) => sum + turn.tokens, 0);
+  if (totalTokens * scale < options.config.minFoldTokens) return { reason: "range-too-small" };
+  // 即使一次不能降到阈值以下，也允许释放可用空间。实际收益在生成摘要后检查。
   return { candidates: { turns: picked, totalTokens } };
-}
-
-/** 一轮里未被折叠过的 token（已折叠部分在上下文里只剩摘要，不再占预算） */
-function liveTokensOf(turn: Turn, folded: Set<string>): number {
-  if (turn.tokens === 0) return 0;
-  let live = 0;
-  for (const id of turn.entryIds) if (!folded.has(id)) live += 1;
-  if (live === 0) return 0;
-  if (live === turn.entryIds.length) return turn.tokens;
-  return Math.round((turn.tokens * live) / turn.entryIds.length);
 }
 
 /**
@@ -267,12 +182,8 @@ function isTurnComplete(branch: SessionEntry[], turn: Turn): boolean {
     if (entry?.type !== "message") continue;
     const role = entry.message.role;
     if (role === "toolResult" || role === "user") return true;
-    const content = entry.message.content;
-    if (!Array.isArray(content)) return true;
-    return !content.some((block) => {
-      const b = block as Record<string, unknown> | null;
-      return b !== null && typeof b === "object" && b.type === "toolCall";
-    });
+    if (entry.message.role !== "assistant") continue;
+    return !entry.message.content.some((block) => block.type === "toolCall");
   }
   return false;
 }
@@ -301,67 +212,24 @@ function messageText(message: unknown): string {
   return parts.join("\n");
 }
 
-/** 边界草稿：context_edit 列表 + 一条元数据记录 */
-export interface FoldDraft {
-  type: "context_edit";
-  targetId: string;
-  replacement: { content: Array<{ type: "text"; text: string }> } | null;
+export function summaryContent(record: FoldRecord): Array<{ type: "text"; text: string }> {
+  const text = buildSummaryHeader(record.blockId, record.entryIds.length, record.summary, record.topic);
+  return [{ type: "text", text }];
 }
 
-export interface RecordDraft {
-  type: "custom";
-  customType: "fold-record";
-  data: FoldRecord;
-}
-
-export interface Drafts {
-  entries: Array<FoldDraft | RecordDraft>;
-  record: FoldRecord;
-}
-
-/**
- * 生成要追加的条目。
- *
- * 头条目内容换成摘要（传数组格式，避免角色相关的类型分歧），
- * 其余条目设为 null 从投影中移除，最后写一条元数据记录。
- */
-export function buildDrafts(
-  range: FoldRange,
-  blockId: string,
-  summary: string,
-  header: string,
-  tokensAfter: number,
-  topic?: string,
-): Drafts {
-  const record: FoldRecord = {
-    blockId,
-    entryIds: range.entryIds,
-    headEntryId: range.headEntryId,
-    summary,
-    topic,
-    tokensBefore: range.tokensBefore,
-    tokensAfter,
-    createdAt: Date.now(),
-  };
-
-  const entries: Array<FoldDraft | RecordDraft> = [];
-
-  // 头条目：换成摘要，保留 original 角色与位置
-  entries.push({
-    type: "context_edit",
-    targetId: range.headEntryId,
-    replacement: { content: [{ type: "text", text: header }] },
-  });
-
-  // 其余条目：从上下文消失
-  for (const id of range.entryIds.slice(1)) {
-    entries.push({ type: "context_edit", targetId: id, replacement: null });
+/** 保留完整元数据。合并时直接覆盖原头，只清除其他仍可见的旧头。 */
+export function buildDrafts(records: FoldRecord[], old: FoldRecord[]): SessionBoundaryDraft[] {
+  const entries: SessionBoundaryDraft[] = [];
+  for (const record of records) {
+    const targetId = record.headEntryId;
+    entries.push({ type: "context_edit", targetId, replacement: { content: summaryContent(record) } });
+    const removed = record.merged ? old.map((r) => r.headEntryId) : record.entryIds;
+    for (const id of removed) {
+      if (id !== targetId) entries.push({ type: "context_edit", targetId: id, replacement: null });
+    }
+    entries.push({ type: "custom", customType: "fold-record", data: record });
   }
-
-  // 元数据：不进上下文，只用于重建
-  entries.push({ type: "custom", customType: "fold-record", data: record });
-
-  return { entries, record };
+  return entries;
 }
 
 /** 一批折叠的轮次范围（模型给出的序号区间） */
@@ -411,44 +279,15 @@ export function fallbackBatches(candidates: Candidates, count: number): BatchPla
   return plans;
 }
 
-/**
- * 校验模型给的切分方案。
- *
- * 要求：序号递增、不重叠、不越界。合法部分保留，空洞用后续轮次补齐，
- * 保证覆盖完整且每轮只被折一次。
- */
+/** 不接受越界、重叠或留空的切分，整份回退，避免把主题套到错误的轮次上。 */
 export function normalizeBatches(candidates: Candidates, plans: BatchPlan[]): BatchPlan[] {
-  const turns = candidates.turns;
-  if (turns.length === 0) return [];
-  const minIndex = turns[0].index;
-  const maxIndex = turns[turns.length - 1].index;
-
-  const valid = plans
-    .map((p) => ({
-      from: Math.max(minIndex, Math.min(maxIndex, Math.floor(p.from))),
-      to: Math.max(minIndex, Math.min(maxIndex, Math.floor(p.to))),
-      topic: typeof p.topic === "string" ? p.topic.trim() : "",
-    }))
-    .filter((p) => p.from <= p.to)
-    .sort((a, b) => a.from - b.from);
-
-  // 去掉重叠：后一批的起点推到前一批结尾之后
-  const cleaned: BatchPlan[] = [];
-  let cursor = minIndex;
-  for (const p of valid) {
-    const from = Math.max(p.from, cursor);
-    if (from > p.to) continue;
-    cleaned.push({ from, to: p.to, topic: p.topic });
-    cursor = p.to + 1;
-    if (cursor > maxIndex) break;
+  const sorted = [...plans].sort((a, b) => a.from - b.from);
+  let cursor = 1;
+  for (const plan of sorted) {
+    if (plan.from !== cursor || !Number.isInteger(plan.to) || plan.to < plan.from || plan.to > candidates.turns.length) {
+      return fallbackBatches(candidates, 3);
+    }
+    cursor = plan.to + 1;
   }
-
-  // 尾部有空洞就补一批；完全为空时整体均分
-  if (cleaned.length === 0) return fallbackBatches(candidates, 1);
-  const last = cleaned[cleaned.length - 1];
-  if (last.to < maxIndex) {
-    cleaned.push({ from: last.to + 1, to: maxIndex, topic: "" });
-  }
-
-  return cleaned;
+  return cursor === candidates.turns.length + 1 ? sorted : fallbackBatches(candidates, 3);
 }

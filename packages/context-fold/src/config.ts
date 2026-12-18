@@ -9,7 +9,7 @@ export type BatchMode = "serial" | "parallel";
 export interface FoldModelRef {
   provider: string;
   modelId: string;
-  /** off / low / medium / high，模型不支持思考时忽略 */
+  /** 思考等级，取值范围见 REASONING_OPTIONS；模型不支持思考时忽略 */
   reasoning: string;
 }
 
@@ -45,13 +45,13 @@ export interface FoldConfig {
 
 export const DEFAULT_CONFIG: FoldConfig = {
   enabled: true,
-  foldAtTokens: 150_000,
+  foldAtTokens: 200_000,
   keepRecentTokens: 20_000,
   safetyRatio: 0.9,
   minGrowth: 15_000,
   minFoldTokens: 8_000,
-  batchMode: "serial",
-  batchConcurrency: 3,
+  batchMode: "parallel",
+  batchConcurrency: 5,
   foldModels: [],
 };
 
