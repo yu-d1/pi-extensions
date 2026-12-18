@@ -27,18 +27,18 @@ export const glmPlan: TokenPlan = {
     const limits = data?.data?.limits || [];
     const tokenLimits = limits.filter((x: any) => (x.type || "").toLowerCase() === "tokens_limit");
     if (tokenLimits.length === 0) return { modelPrefix: "", display: "无数据", color: "err" };
-    let fiveHour = tokenLimits[0];
-    let weekly = tokenLimits[1];
-    if (fiveHour?.unit === 6) [fiveHour, weekly] = [weekly, fiveHour];
-    const intervalRemaining = 100 - (fiveHour?.percentage ?? 0);
-    const weeklyRemaining = 100 - (weekly?.percentage ?? 0);
+    const weekly = tokenLimits.find((x: any) => x.unit === 6) ?? (tokenLimits.length > 1 ? tokenLimits[1] : undefined);
+    const fiveHour = tokenLimits.find((x: any) => x !== weekly);
+    const intervalRemaining = typeof fiveHour?.percentage === "number" ? 100 - fiveHour.percentage : null;
+    const weeklyRemaining = typeof weekly?.percentage === "number" ? 100 - weekly.percentage : null;
+    if (intervalRemaining === null && weeklyRemaining === null) return { modelPrefix: "", display: "无数据", color: "err" };
     const now = Date.now();
     const intervalReset = typeof fiveHour?.nextResetTime === "number" && fiveHour.nextResetTime > now ? fiveHour.nextResetTime : null;
     const weeklyReset = typeof weekly?.nextResetTime === "number" && weekly.nextResetTime > now ? weekly.nextResetTime : null;
     return {
       modelPrefix: "",
-      display: formatTokenPlanDisplay(intervalRemaining, weeklyRemaining, intervalReset, weeklyReset, ctx.style, ctx.percentDigits),
-      color: quotaColor(intervalRemaining, weeklyRemaining),
+      display: formatTokenPlanDisplay(intervalRemaining, weeklyRemaining, intervalReset, weeklyReset, ctx.style, ctx.percentDigits, null, ctx.content),
+      color: quotaColor(intervalRemaining ?? 100, weeklyRemaining ?? 100),
     };
   },
 };

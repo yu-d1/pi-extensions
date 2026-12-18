@@ -92,46 +92,41 @@ export function addUsageToBucket(target: TokenBucket, delta: UsageDelta | null |
   target.cost += toCount(delta?.cost);
 }
 
-/**
- * 输入口径：`input` 字段到底含不含缓存。两种口径都要支持。
- *
- * OpenAI 通道的适配器会主动做减法（input = prompt_tokens - cached_tokens），
- * 所以那边 input 是「纯新增」。但 Anthropic 兼容端点只是原样透传 provider 的
- * input_tokens，遵不遵守规范取决于服务端——实测 minimax 与 commandcodego
- * 返回的 input_tokens 已经包含缓存，这时再与 cacheRead 相加就会把缓存算两遍，
- * 命中率被永久钉在 50% 附近（真实值可能是 99%）。
- */
+/** pi-ai 以新增输入为标准；部分供应商返回的是已含缓存的总输入。 */
 export type InputScope = "exclusive" | "inclusive";
 
-/**
- * 判定 exclusive 的阈值：cacheRead / input 超过它即认为 input 不含缓存。
- *
- * inclusive 的口径下 input 已含缓存，比值恒 < 1（实测 0.93~1.00）；
- * exclusive 的口径下缓存命中量与本轮新增无关，长会话中比值可达数倍到数千倍
- * （实测最小 1.99）。1.25 在两者之间且两侧都有充分余量。
- */
-export const INPUT_SCOPE_EXCLUSIVE_RATIO = 1.25;
+interface ScopeUsage {
+  provider?: string;
+  model?: string;
+  api?: string;
+  input?: number;
+  output?: number;
+  totalTokens?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  inputScope?: InputScope;
+  scopeVersion?: number;
+}
 
 /**
- * 判定口径。依据是「一个模型整体的 cacheRead 与 input 谁更大」。
- *
- * 为什么不再用「cacheRead ≈ 上一轮 input」逐轮判定：
- *   那个判据要求参照物是**同一模型**上一轮的 input，参照物一旦取错
- *   （同会话切模型时极易取到别的模型），本轮就会被误判；而被误判的结论
- *   又会落盘并被后续轮次与后续日期当作事实沿用，误差层层传播。
- *   实测它在 commandcodego 上把整天数据打成了 exclusive，总量直接翻倍。
- *
- * 现在的依据是口径的数学定义，与参照物无关：
- *   - exclusive：input 是纯新增，长会话里命中量远大于新增 → cacheRead/input >> 1
- *   - inclusive：input 是含缓存的总量 → cacheRead 必然 ≤ input，比值 < 1
- * 实测分布：inclusive 侧 ≈0.93~1.00，exclusive 侧最小 1.99，阈值 1.25 分得很开。
- *
- * 参数是该模型累计的 input 与 cacheRead 总量（至少要有一轮同时命中缓存才成立），
- * 样本不足或从没命中过缓存时返回 undefined，由调用方保持未知。
+ * 每条记录独立判定，不能用命中率反推口径。新版日志固定保存判定结果；
+ * 旧日志的 inputScope 由累计比值猜出，不作为可信依据。
  */
-export function detectInputScope(totalInput: number, totalCacheRead: number): InputScope | undefined {
-  if (totalInput <= 0 || totalCacheRead <= 0) return undefined;
-  return totalCacheRead / totalInput > INPUT_SCOPE_EXCLUSIVE_RATIO ? "exclusive" : "inclusive";
+export function resolveInputScope(usage: ScopeUsage): InputScope {
+  if (usage.scopeVersion === 2 && (usage.inputScope === "inclusive" || usage.inputScope === "exclusive")) {
+    return usage.inputScope;
+  }
+  const provider = usage.provider || usage.model?.split("/")[0];
+  const input = toCount(usage.input);
+  const cached = toCount(usage.cacheRead) + toCount(usage.cacheWrite);
+  if (cached > input) return "exclusive";
+  // OpenAI 适配器已扣除缓存；MiniMax 的 Anthropic 兼容端点与 GO 则透传总输入。
+  if (usage.api?.startsWith("openai-")) return "exclusive";
+  if (provider === "commandcodego" || provider === "minimax" ||
+      provider === "minimax-cn" || provider === "minimax_local") return "inclusive";
+  // 只有总量能明确证明已包含缓存时才扣减。无证据按 pi-ai 的标准口径处理。
+  if (cached > 0 && usage.totalTokens === input + toCount(usage.output)) return "inclusive";
+  return "exclusive";
 }
 
 /**
@@ -220,8 +215,8 @@ export function formatSpeed(tokensPerSecond: number, digits: number): string {
   return n.toFixed(2);
 }
 
-/** 金额：$0.12 / ¥12.34 */
-export function formatAmount(value: number, digits: number, currency: "$" | "¥" = "$"): string {
+/** 金额：$0.12 / ¥12.34 / ◈100.5 */
+export function formatAmount(value: number, digits: number, currency: "$" | "¥" | "◈" = "$"): string {
   const n = Number(value);
   if (!Number.isFinite(n)) return "--";
   return currency + n.toFixed(clampDigits(digits, [1, 2], 2));

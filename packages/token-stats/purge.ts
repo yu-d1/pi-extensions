@@ -1,43 +1,35 @@
-// =============================================================================
-// 统计数据清理
-// =============================================================================
-// 三层数据必须同步删除，否则同一段时间在报表与终端视图里会显示成两组数字：
-//   raw/   逐轮明细（网页报表的唯一数据源）
-//   hourly/ 小时聚合（/stats hour）
-//   daily/  日聚合（/stats day|week|month|year）
-//
-// 删除前先把要删的文件全部找出来、统计体积，再逐个删；
-// 中途失败不影响其它文件，最后按「已删 / 失败」分别汇报，不静默吞错。
-
-import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { homedir } from "node:os";
+import { refreshExistingReportLocked } from "./report";
+import { atomicWrite, dayFiles, LOGS_DIR, RAW_DIR, recordDate, withStorageLock } from "./storage";
 
-const LOGS_DIR = join(homedir(), ".pi/agent/extensions/token-stats-logs");
-const RAW_DIR = join(LOGS_DIR, "raw");
 const HOURLY_DIR = join(LOGS_DIR, "hourly");
-const DAILY_DIR = join(LOGS_DIR, "daily");
-const DAILY_FILE = join(DAILY_DIR, "daily.jsonl");
-
-/** `YYYY-MM-DD.jsonl` 这种按日分片的目录 */
-const DAY_FILE = /^(\d{4}-\d{2}-\d{2})\.jsonl$/;
+const DAILY_FILE = join(LOGS_DIR, "daily", "daily.jsonl");
 
 export interface PurgeScope {
-  /** 起始日期（含），`YYYY-MM-DD` */
   from: string;
-  /** 结束日期（含），`YYYY-MM-DD` */
   to: string;
 }
 
+type Kind = "raw" | "hourly" | "daily";
+interface Change {
+  file: string;
+  kind: Kind;
+  dates: string[];
+  bytes: number;
+  digest: string;
+  drop: boolean;
+}
+
 export interface PurgePlan {
+  scope: PurgeScope;
+  changes: Change[];
   rawFiles: string[];
   hourlyFiles: string[];
-  /** daily.jsonl 中需要删除的日期行 */
   dailyDates: string[];
-  /** daily.jsonl 清空后是否整个删掉 */
   dropDailyFile: boolean;
   bytes: number;
-  /** 命中范围内实际有数据的日期（升序） */
   dates: string[];
 }
 
@@ -48,147 +40,111 @@ export interface PurgeResult {
   failures: string[];
 }
 
-/** 列出目录下所有 `YYYY-MM-DD.jsonl` 的日期；给了范围就只保留范围内的 */
-async function listDayFiles(dir: string, from?: string, to?: string) {
-  let names: string[];
-  try {
-    names = await readdir(dir);
-  } catch {
-    return [];
-  }
-  const out: string[] = [];
-  for (const name of names) {
-    const m = DAY_FILE.exec(name);
-    const date = m?.[1];
-    if (!date) continue;
-    if (from !== undefined && date < from) continue;
-    if (to !== undefined && date > to) continue;
-    out.push(date);
-  }
-  return out.sort();
-}
-
-async function sizeOf(file: string): Promise<number> {
-  try {
-    return (await stat(file)).size;
-  } catch {
-    return 0;
-  }
-}
-
-/** 读出 daily.jsonl 里所有日期（坏行忽略） */
-async function listDailyDates(): Promise<string[]> {
-  let text: string;
-  try {
-    text = await readFile(DAILY_FILE, "utf-8");
-  } catch {
-    return [];
-  }
-  const out: string[] = [];
-  for (const line of text.split("\n")) {
-    const t = line.trim();
-    if (!t) continue;
-    try {
-      const row = JSON.parse(t) as { date?: unknown };
-      if (typeof row.date === "string") out.push(row.date);
-    } catch {
-      // 坏行跳过
-    }
-  }
-  return out.sort();
-}
-
-/** 所有有数据的日期（三层取并集，用于给用户展示可选范围） */
-export async function listAllDates(): Promise<string[]> {
-  const [raw, hourly, daily] = await Promise.all([
-    listDayFiles(RAW_DIR),
-    listDayFiles(HOURLY_DIR),
-    listDailyDates(),
-  ]);
-  return Array.from(new Set([...raw, ...hourly, ...daily])).sort();
-}
-
-/** 统计某范围内要删什么，不实际删除（供确认弹窗展示） */
-export async function planPurge(scope: PurgeScope): Promise<PurgePlan> {
-  const { from, to } = scope;
-  const [rawDates, hourlyDates, dailyAll] = await Promise.all([
-    listDayFiles(RAW_DIR, from, to),
-    listDayFiles(HOURLY_DIR, from, to),
-    listDailyDates(),
-  ]);
-
-  const dailyDates = dailyAll.filter((d) => d >= from && d <= to);
-
-  const rawFiles = rawDates.map((d) => join(RAW_DIR, `${d}.jsonl`));
-  const hourlyFiles = hourlyDates.map((d) => join(HOURLY_DIR, `${d}.jsonl`));
-
-  let bytes = 0;
-  for (const f of [...rawFiles, ...hourlyFiles]) bytes += await sizeOf(f);
-  bytes += await sizeOf(DAILY_FILE);
-
-  const dates = Array.from(new Set([...rawDates, ...hourlyDates, ...dailyDates])).sort();
-
-  return {
-    rawFiles,
-    hourlyFiles,
-    dailyDates,
-    dropDailyFile: dailyDates.length >= dailyAll.length && dailyAll.length > 0,
-    bytes,
-    dates,
-  };
-}
-
-/** 执行删除。daily 是单个文件，按行过滤后写回，全删则直接移除文件 */
-export async function runPurge(plan: PurgePlan): Promise<PurgeResult> {
-  const failures: string[] = [];
-  let removedFiles = 0;
-
-  for (const file of [...plan.rawFiles, ...plan.hourlyFiles]) {
-    try {
-      await rm(file, { force: true });
-      removedFiles++;
-    } catch (error) {
-      failures.push(`${file}：${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  if (plan.dailyDates.length) {
-    const drop = new Set(plan.dailyDates);
-    try {
-      if (plan.dropDailyFile) {
-        await rm(DAILY_FILE, { force: true });
-        removedFiles++;
-      } else {
-        const text = await readFile(DAILY_FILE, "utf-8");
-        const kept: string[] = [];
-        for (const line of text.split("\n")) {
-          const t = line.trim();
-          if (!t) continue;
-          let date: unknown;
-          try {
-            date = (JSON.parse(t) as { date?: unknown }).date;
-          } catch {
-            kept.push(t); // 坏行原样保留，不因清理而丢数据
-            continue;
-          }
-          if (typeof date !== "string" || !drop.has(date)) kept.push(t);
+/** 旧版 UTC 明细文件可能包含两个本地日期；逐行判断，保留未命中的原始字节和坏行。 */
+function partition(file: string, kind: Kind, body: string, scope: PurgeScope) {
+  const dates = new Set<string>();
+  const matches = (date: string) => date >= scope.from && date <= scope.to;
+  let kept = "";
+  if (kind === "hourly") {
+    const date = file.slice(-16, -6);
+    if (!matches(date)) return null;
+    dates.add(date);
+  } else {
+    for (const line of body.split(/(?<=\n)/)) {
+      try {
+        const row = JSON.parse(line);
+        const date = kind === "raw" ? recordDate(row) : row.date;
+        if (typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date) && matches(date)) {
+          dates.add(date);
+          continue;
         }
-        await writeFile(DAILY_FILE, kept.length ? kept.join("\n") + "\n" : "", "utf-8");
-      }
-    } catch (error) {
-      failures.push(`${DAILY_FILE}：${error instanceof Error ? error.message : String(error)}`);
+      } catch { /* 无法确定日期的原文不得删除 */ }
+      kept += line;
     }
+    if (!dates.size) return null;
+    if (!kept.trim()) kept = "";
   }
+  const change: Change = {
+    file, kind, dates: [...dates], drop: !kept,
+    bytes: Buffer.byteLength(body) - Buffer.byteLength(kept),
+    digest: createHash("sha256").update(body).digest("hex"),
+  };
+  return { change, kept };
+}
 
+async function inspect(scope: PurgeScope): Promise<PurgePlan> {
+  const changes: Change[] = [];
+  const add = async (file: string, kind: Kind) => {
+    let body: string;
+    try {
+      body = await readFile(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    const part = partition(file, kind, body, scope);
+    if (part) changes.push(part.change);
+  };
+  for (const name of await dayFiles(RAW_DIR)) await add(join(RAW_DIR, name), "raw");
+  for (const name of await dayFiles(HOURLY_DIR)) await add(join(HOURLY_DIR, name), "hourly");
+  await add(DAILY_FILE, "daily");
+  const daily = changes.find(c => c.kind === "daily");
   return {
-    removedFiles,
-    removedDays: plan.dates.length,
-    bytes: plan.bytes,
-    failures,
+    scope, changes,
+    rawFiles: changes.filter(c => c.kind === "raw").map(c => c.file),
+    hourlyFiles: changes.filter(c => c.kind === "hourly").map(c => c.file),
+    dailyDates: daily?.dates ?? [],
+    dropDailyFile: daily?.drop ?? false,
+    bytes: changes.reduce((sum, c) => sum + c.bytes, 0),
+    dates: [...new Set(changes.flatMap(c => c.dates))].sort(),
   };
 }
 
-/** 人类可读体积 */
+export async function listAllDates(): Promise<string[]> {
+  return (await inspect({ from: "0000-01-01", to: "9999-12-31" })).dates;
+}
+
+export function planPurge(scope: PurgeScope): Promise<PurgePlan> {
+  return inspect(scope);
+}
+
+export function runPurge(plan: PurgePlan): Promise<PurgeResult> {
+  return withStorageLock(async () => {
+    const result: PurgeResult = { removedFiles: 0, removedDays: 0, bytes: 0, failures: [] };
+    // 等待用户确认期间不持锁；确认后若其他实例已写入，取消删除，不能扩大范围。
+    const current = await inspect(plan.scope);
+    if (JSON.stringify(current.changes) !== JSON.stringify(plan.changes)) {
+      result.failures.push("确认期间统计数据已变化，未删除任何内容，请重新选择范围。");
+      return result;
+    }
+    const removed = new Set(plan.dates);
+    for (const change of current.changes) {
+      try {
+        if (change.drop) {
+          await unlink(change.file);
+          result.removedFiles++;
+        } else {
+          const body = await readFile(change.file, "utf8");
+          const part = partition(change.file, change.kind, body, plan.scope);
+          if (!part || part.change.digest !== change.digest) throw new Error("日志已变化");
+          await atomicWrite(change.file, part.kept);
+        }
+        result.bytes += change.bytes;
+      } catch (error) {
+        for (const date of change.dates) removed.delete(date);
+        result.failures.push(`${change.file}：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    result.removedDays = removed.size;
+    try {
+      await refreshExistingReportLocked();
+    } catch (error) {
+      result.failures.push(`网页数据未完全更新，请重新执行 /stats html：${error instanceof Error ? error.message : String(error)}`);
+    }
+    return result;
+  });
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -196,7 +152,6 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
-/** 该范围内是否有任何数据 */
 export function isEmpty(plan: PurgePlan): boolean {
-  return plan.rawFiles.length === 0 && plan.hourlyFiles.length === 0 && plan.dailyDates.length === 0;
+  return !plan.changes.length;
 }

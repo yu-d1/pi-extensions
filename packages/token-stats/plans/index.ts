@@ -11,11 +11,11 @@ import { deepseekPlan } from "./deepseek";
 import { mimoPlan } from "./mimo";
 import { commandCodeGoPlan } from "./commandcodego";
 import { openAICodexPlan } from "./openai-codex";
+import { openAICreditsPlan } from "./openai-credits";
 
 export const BUILTIN_PLANS: TokenPlan[] = [
-  minimaxPlan, glmPlan, kimiPlan, deepseekPlan, mimoPlan, commandCodeGoPlan, openAICodexPlan,
+  minimaxPlan, glmPlan, kimiPlan, deepseekPlan, mimoPlan, commandCodeGoPlan, openAICodexPlan, openAICreditsPlan,
 ];
 
-export { checkLoginPlanPrereq, mimoLog, bindMimoFeedback, resetMimoLoginBackoff } from "./mimo";
-export { DEFAULT_QUOTA_TIMEOUT_MS, quotaTimeout } from "./shared";
-export type { PlanFormatContext, QuotaStyle, TokenPlan } from "./shared";
+export { DEFAULT_QUOTA_CONTENT, DEFAULT_QUOTA_TIMEOUT_MS, formatBalanceValue, quotaTimeout } from "./shared";
+export type { BalanceUnit, PlanFormatContext, QuotaContentKey, QuotaStyle, TokenPlan } from "./shared";

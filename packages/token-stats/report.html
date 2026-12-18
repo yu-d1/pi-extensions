@@ -417,7 +417,7 @@ footer { margin-top: 22px; text-align: center; font-size: 11.5px; color: var(--t
 (function () {
   "use strict";
 
-  var EXPECTED_VERSION = 2;
+  var EXPECTED_VERSION = 3;
   var PAGE_SIZES = [20, 100, 500];   // 明细每页可选行数
   var PAGE_LIST_MAX = 300;           // 页数超过此值时页码改用数字输入（避免几千个 option）
   // 本地服务地址：由 pi 在 /stats 统计查询时拉起，页面只做状态展示与控制
@@ -454,8 +454,8 @@ footer { margin-top: 22px; text-align: center; font-size: 11.5px; color: var(--t
   var unpacked = Object.create(null);
   /** 已加载的分片：日期 → PackedTurn[] */
   var shards = Object.create(null);
-  /** 正在加载/已尝试且失败的分片，避免重复注入 */
-  var loading = Object.create(null);
+  // 共享单一串行队列，切换区间时等待在途分片，不能重复轮询微任务。
+  var shardQueue = Promise.resolve();
 
   /** 从索引恢复字典与日期列表（首次加载与刷新都走这里） */
   function resetFromIndex() {
@@ -464,7 +464,9 @@ footer { margin-top: 22px; text-align: center; font-size: 11.5px; color: var(--t
     sessionName = IDX.sessions;
     unpacked = Object.create(null);
     shards = Object.create(null);
-    loading = Object.create(null);
+    foot.textContent = "数据生成于 " + new Date(IDX.generatedAt).toLocaleString("zh-CN") +
+      "　·　共 " + dates.length + " 天 / " + IDX.models.length + " 个模型" +
+      "　·　逐日分片按需加载";
     // 清掉上一次注入留下的全局，防止 onload 读到过期分片
     try { delete window.__REPORT_DAY__; } catch (e) { window.__REPORT_DAY__ = undefined; }
   }
@@ -499,40 +501,27 @@ footer { margin-top: 22px; text-align: center; font-size: 11.5px; color: var(--t
    * 并发时后一个的赋值会覆盖前一个还没读走的数据。
    */
   function ensureShards(list) {
-    var need = [];
-    for (var i = 0; i < list.length; i++) {
-      var d = list[i];
-      if (!shards[d] && !loading[d]) need.push(d);
-    }
-    if (!need.length) return Promise.resolve();
-
-    return new Promise(function (resolve) {
-      var pos = 0;
-      function next() {
-        if (pos >= need.length) return resolve();
-        var date = need[pos++];
-        loading[date] = true;
-        var el = document.createElement("script");
-        el.src = "report-day-" + date + ".js";
-        el.onload = function () {
-          var day = window.__REPORT_DAY__;
-          // 分片自己的 date 才算数：串行注入下它一定是刚加载那个
-          if (day && day.date === date && day.version === EXPECTED_VERSION) {
-            shards[date] = day.turns || [];
-          } else {
-            shards[date] = shards[date] || [];
+    var target = shards;
+    list.forEach(function (date) {
+      shardQueue = shardQueue.then(function () {
+        if (target !== shards || target[date]) return;
+        return new Promise(function (resolve) {
+          var el = document.createElement("script");
+          el.src = "report-day-" + date + ".js?t=" + encodeURIComponent(IDX.generatedAt);
+          function finish(day) {
+            target[date] = day && day.date === date && day.version === EXPECTED_VERSION
+              ? day.turns || [] : [];
+            el.remove();
+            resolve();
           }
-          next();
-        };
-        el.onerror = function () {
-          // 分片缺失（数据被清过 / 还没生成）：当作该日无记录，不让整页失败
-          shards[date] = [];
-          next();
-        };
-        document.body.appendChild(el);
-      }
-      next();
+          window.__REPORT_DAY__ = undefined;
+          el.onload = function () { finish(window.__REPORT_DAY__); };
+          el.onerror = function () { finish(null); };
+          document.body.appendChild(el);
+        });
+      });
     });
+    return shardQueue;
   }
 
   /** 当前区间里哪些日期还没有分片数据 */
@@ -1631,11 +1620,11 @@ footer { margin-top: 22px; text-align: center; font-size: 11.5px; color: var(--t
         shutdown.disabled = true;
         clearSvcError();
         svcCall("/api/shutdown", {}, 4000)
-          .then(function () { paintService(null, "服务已停止，执行 /stats 统计查询可重新拉起"); })
-          .catch(function () { paintService(null, "服务已停止，执行 /stats 统计查询可重新拉起"); })
-          .finally(function () {
-            if (svcTimer) { clearInterval(svcTimer); svcTimer = null; }
-          });
+          .then(function (r) {
+            if (!r || !r.stopped) throw new Error("服务未确认关闭");
+            paintService(null, "服务已停止，执行 /stats 统计查询可重新拉起");
+          })
+          .catch(function (e) { showSvcError(e.message); refreshServiceStatus(); });
       };
     }
 
@@ -1645,8 +1634,8 @@ footer { margin-top: 22px; text-align: center; font-size: 11.5px; color: var(--t
         runNow.disabled = true;
         svcAction("/api/run-now")
           .then(function (st) {
-            // 立刻统计后数据变了：顺带刷新页面数据
-            return reloadAfterStats(st);
+            if (st.lastError) throw new Error(st.lastError);
+            return reloadReport();
           })
           .catch(function (e) { showSvcError(e.message); })
           .finally(function () {
@@ -1669,27 +1658,41 @@ footer { margin-top: 22px; text-align: center; font-size: 11.5px; color: var(--t
     svcTimer = setInterval(refreshServiceStatus, SERVICE_POLL_MS);
   }
 
-  /**
-   * 立刻统计后重读索引与当天分片，让页面数据跟上。
-   * 只重注入索引脚本 + 清掉分片缓存，随后走一次完整 render ——
-   * 因为新数据可能带来新的日期/模型，总体统计必须整块重算。
-   */
-  function reloadAfterStats(state) {
-    if (!state || !state.lastRunAt) return null;
-    return new Promise(function (resolve) {
+  // 刷新索引时模型下标可能变化，按模型名保留筛选条件。
+  var pendingReload = null;
+  function reloadReport() {
+    if (pendingReload) return pendingReload;
+    pendingReload = new Promise(function (resolve, reject) {
       var el = document.createElement("script");
       el.src = "report-index.js?t=" + Date.now();
       el.onload = function () {
+        el.remove();
         var idx = window.__REPORT_INDEX__;
-        if (!idx || idx.version !== EXPECTED_VERSION) return resolve(null);
+        if (!idx || idx === IDX || idx.version !== EXPECTED_VERSION) {
+          return reject(new Error("索引无效，请重新执行 /stats html"));
+        }
+        var selected = state.model === null ? null : modelName[state.model];
+        var quick = document.querySelector(".dates .quick button.on");
+        IDX = idx;
         resetFromIndex();
-        state.page = 0;
+        state.model = selected === null ? null : modelName.indexOf(selected);
+        if (state.model === -1) state.model = null;
+        todayStr = isoOf(new Date());
+        var range = quick && resolveRange(quick.getAttribute("data-quick"));
+        if (range) {
+          state.from = range.from;
+          state.to = range.to;
+        }
         render();
         resolve(true);
       };
-      el.onerror = function () { resolve(null); };
+      el.onerror = function () {
+        el.remove();
+        reject(new Error("读取报表索引失败"));
+      };
       document.body.appendChild(el);
-    });
+    }).finally(function () { pendingReload = null; });
+    return pendingReload;
   }
 
   /**
@@ -1747,72 +1750,11 @@ footer { margin-top: 22px; text-align: center; font-size: 11.5px; color: var(--t
     }
   }
 
-  // ── 刷新明细：只重读当前区间的分片，不动上方统计 ────────
-  // 按钮在「逐轮明细」工具栏里，语义就是刷新下面的请求详情。
-  // 若连索引一起重载，会连带重置模型筛选、日期区间和滚动位置，
-  // 与「刷新列表」的直觉不符，所以这里只做明细这一块。
-  var reloading = false;
-
-  /** 重新注入指定日期的分片，覆盖内存里已缓存的旧数据 */
-  function reloadShards(list) {
-    return new Promise(function (resolve) {
-      var pos = 0;
-      function next() {
-        if (pos >= list.length) return resolve();
-        var date = list[pos++];
-        var el = document.createElement("script");
-        el.src = "report-day-" + date + ".js?t=" + Date.now();
-        el.onload = function () {
-          var day = window.__REPORT_DAY__;
-          if (day && day.date === date && day.version === EXPECTED_VERSION) {
-            shards[date] = day.turns || [];
-            delete unpacked[date];        // 解包缓存必须一起失效
-          }
-          next();
-        };
-        el.onerror = function () {
-          // 分片已不存在（数据被清理）：当作该日无记录，并清掉旧缓存
-          shards[date] = [];
-          delete unpacked[date];
-          next();
-        };
-        document.body.appendChild(el);
-      }
-      next();
-    });
-  }
-
+  // 明细行中的模型和会话均为字典下标，刷新时必须同步替换索引。
   function reloadDetail() {
-    if (reloading) return;
-    if (!current.selDates.length) return;
-    reloading = true;
     setRefreshBusy(true);
-
-    // 记下发起时的区间与渲染代次：刷新期间用户若切了区间，
-    // 结果不能再往新区间上套（否则表格与上方统计会对不上）
-    var want = current.selDates.slice();
-    var token = renderToken;
-
-    reloadShards(want).then(function () {
-      reloading = false;
-      setRefreshBusy(false);
-      if (token !== renderToken) return;   // 区间已变，交由那次 render 决定
-
-      // 只重建明细行与表格，不动总览/趋势/热力图
-      current.rows = buildRows(current.selDates);
-      state.page = 0;
-
-      if (document.getElementById("detailBody")) {
-        renderDetailPage();
-      } else {
-        // 上次渲染时该区间没有记录（走了 empty-state），此时整块重绘明细卡片
-        var card = document.getElementById("detailCard");
-        if (card) {
-          card.outerHTML = renderDetail(current.agg);
-          bindDetailEvents();
-        }
-      }
-    });
+    reloadReport().catch(function (e) { showSvcError(e.message); })
+      .finally(function () { setRefreshBusy(false); });
   }
 
   function setRefreshBusy(busy) {
@@ -1846,6 +1788,7 @@ footer { margin-top: 22px; text-align: center; font-size: 11.5px; color: var(--t
   }
 
   function applyQuick(key) {
+    todayStr = isoOf(new Date());
     var preset = resolveRange(key);
     if (!preset) return;
     state.from = preset.from;
@@ -1885,9 +1828,7 @@ footer { margin-top: 22px; text-align: center; font-size: 11.5px; color: var(--t
     }, 150);
   });
 
-  foot.textContent = "数据生成于 " + new Date(IDX.generatedAt).toLocaleString("zh-CN") +
-    "　·　共 " + dates.length + " 天 / " + IDX.models.length + " 个模型" +
-    "　·　逐日分片按需加载";
+
 
   render();
   bindService();

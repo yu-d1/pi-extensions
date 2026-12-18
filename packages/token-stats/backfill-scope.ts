@@ -1,15 +1,8 @@
 /**
  * 历史数据口径回填（一次性维护工具）
  * =============================================================================
- * 用途：旧版本用「cacheRead ≈ 同会话上一轮 input」逐轮判定 inputScope，参照物
- * 在跨模型时会取错，把 inclusive 的模型（实测 commandcodego / minimax）误标成
- * exclusive。被误标的记录在聚合时会把缓存再加一遍，导致总 prompt 翻倍
- * （实测 20.3M 被算成 40.8M）。
- *
- * 本工具按**模型级累计比值**重算口径并就地改写 raw/*.jsonl 的 inputScope 字段：
- *   - 只改口径标记，不动 input / cacheRead / output 等任何数值
- *   - 口径是模型级属性，同一模型的所有记录共享同一结论
- *   - 先整批读入、全部算完再写，中途失败不留半成品
+ * 使用与报表一致的逐轮口径，更新旧版标记，不修改输入、输出或缓存数值。
+ * 请在关闭所有 Pi 实例后执行。
  *
  * 用法（在包目录下）：
  *   node --experimental-strip-types backfill-scope.ts --dry-run   # 只看会改什么
@@ -21,8 +14,7 @@
 import { copyFile, mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { detectInputScope } from "./format";
-import type { InputScope } from "./format";
+import { resolveInputScope, type InputScope } from "./format.ts";
 
 const LOGS_DIR = join(homedir(), ".pi/agent/extensions/token-stats-logs");
 const RAW_DIR = join(LOGS_DIR, "raw");
@@ -33,6 +25,7 @@ interface RawLine {
   cacheRead?: number;
   cacheWrite?: number;
   inputScope?: InputScope;
+  scopeVersion?: number;
   provider?: string;
   modelId?: string;
   model?: string;
@@ -65,9 +58,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  // 阶段一：全量读入，按模型累计口径证据
   const byFile = new Map<string, RawLine[]>();
-  const evidence = new Map<string, { input: number; cacheRead: number }>();
   for (const name of files) {
     const text = await readFile(join(RAW_DIR, name), "utf-8");
     const lines: RawLine[] = [];
@@ -82,40 +73,8 @@ async function main(): Promise<void> {
       }
     }
     byFile.set(name, lines);
-    for (const record of lines) {
-      if ((record as { __unparsed?: string }).__unparsed !== undefined) continue;
-      const key = modelKeyOf(record);
-      let item = evidence.get(key);
-      if (!item) {
-        item = { input: 0, cacheRead: 0 };
-        evidence.set(key, item);
-      }
-      const input = Number(record.input) || 0;
-      const cacheRead = Number(record.cacheRead) || 0;
-      if (input > 0) item.input += input;
-      if (cacheRead > 0) item.cacheRead += cacheRead;
-    }
   }
 
-  // 阶段二：逐模型定口径
-  const decided = new Map<string, InputScope>();
-  for (const [key, item] of evidence) {
-    const scope = detectInputScope(item.input, item.cacheRead);
-    if (scope) decided.set(key, scope);
-  }
-
-  console.log("模型级判定结果：");
-  for (const [key, scope] of decided) {
-    const item = evidence.get(key)!;
-    const ratio = item.input > 0 ? (item.cacheRead / item.input).toFixed(3) : "-";
-    console.log(`  ${key.padEnd(46)} ${scope.padEnd(10)} cacheRead/input=${ratio}`);
-  }
-  const undecided = [...evidence.keys()].filter((k) => !decided.has(k));
-  if (undecided.length > 0) {
-    console.log(`  证据不足、保持原值的模型：${undecided.join(", ")}`);
-  }
-
-  // 阶段三：统计与改写
   let totalRecords = 0;
   let changedRecords = 0;
   const changedByModel = new Map<string, number>();
@@ -123,12 +82,13 @@ async function main(): Promise<void> {
     for (const record of lines) {
       if ((record as { __unparsed?: string }).__unparsed !== undefined) continue;
       totalRecords++;
-      const next = decided.get(modelKeyOf(record));
-      if (!next || record.inputScope === next) continue;
+      const next = resolveInputScope(record);
+      if (record.scopeVersion === 2 && record.inputScope === next) continue;
       changedRecords++;
       const key = modelKeyOf(record);
       changedByModel.set(key, (changedByModel.get(key) ?? 0) + 1);
       record.inputScope = next;
+      record.scopeVersion = 2;
     }
   }
 

@@ -9,7 +9,7 @@ import { formatTokenPlanDisplay, quotaColor, quotaTimeout } from "./shared";
 export const kimiPlan: TokenPlan = {
   id: "kimi",
   name: "Kimi",
-  matchProviders: ["moonshot-cn", "moonshot", "kimi"],
+  matchProviders: ["moonshot-cn", "moonshot", "moonshotai", "moonshotai-cn", "kimi", "kimi-coding"],
   apiKeyEnv: "MOONSHOT_API_KEY",
   baseUrl: "https://api.kimi.com",
   quotaPath: "/coding/v1/usages",
@@ -50,10 +50,21 @@ export const kimiPlan: TokenPlan = {
         if (ms > Date.now()) weeklyReset = ms;
       }
     }
-    if (intervalRemaining >= 100 && weeklyRemaining >= 100) return { modelPrefix: "", display: "无数据", color: "err" };
+    const hasInterval = limits.length > 0;
+    const hasWeekly = !!usage.limit;
+    if (!hasInterval && !hasWeekly) return { modelPrefix: "", display: "无数据", color: "err" };
     return {
       modelPrefix: "",
-      display: formatTokenPlanDisplay(intervalRemaining, weeklyRemaining, intervalReset, weeklyReset, ctx.style, ctx.percentDigits),
+      display: formatTokenPlanDisplay(
+        hasInterval ? intervalRemaining : null,
+        hasWeekly ? weeklyRemaining : null,
+        intervalReset,
+        weeklyReset,
+        ctx.style,
+        ctx.percentDigits,
+        null,
+        ctx.content,
+      ),
       color: quotaColor(intervalRemaining, weeklyRemaining),
     };
   },

@@ -21,6 +21,7 @@ export const minimaxPlan: TokenPlan = {
       headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
       signal: AbortSignal.timeout(quotaTimeout(opts)),
     });
+    if (!r.ok) throw new Error("MiniMax 配额查询 HTTP " + r.status);
     const data = await r.json();
     if (data.base_resp?.status_code === 0) return data;
     throw new Error(data.base_resp?.status_msg || "MiniMax 返回错误");
@@ -41,7 +42,7 @@ export const minimaxPlan: TokenPlan = {
     const weeklyReset = typeof m.weekly_end_time === "number" && m.weekly_end_time > now ? m.weekly_end_time : null;
     return {
       modelPrefix: "",
-      display: formatTokenPlanDisplay(intervalRemaining, weeklyRemaining, intervalReset, weeklyReset, ctx.style, ctx.percentDigits),
+      display: formatTokenPlanDisplay(intervalRemaining, weeklyRemaining, intervalReset, weeklyReset, ctx.style, ctx.percentDigits, null, ctx.content),
       color: quotaColor(intervalRemaining, weeklyRemaining),
     };
   },

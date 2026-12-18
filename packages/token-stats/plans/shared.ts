@@ -13,9 +13,29 @@ export type QuotaColor = "ok" | "warn" | "err";
 /** 套餐配额查询的默认 HTTP 超时（毫秒），可由用户在配置面板覆盖 */
 export const DEFAULT_QUOTA_TIMEOUT_MS = 15_000;
 
-/** fetchQuota 的可选参数：timeoutMs 为本次查询的超时（毫秒） */
+/** 套餐展示内容开关键 */
+export type QuotaContentKey =
+  | "interval5h"
+  | "weekly7d"
+  | "balance"
+  | "used"
+  | "total"
+  | "percent";
+
+export const DEFAULT_QUOTA_CONTENT: Record<QuotaContentKey, boolean> = {
+  interval5h: true,
+  weekly7d: true,
+  balance: true,
+  used: false,
+  total: false,
+  percent: false,
+};
+
+/** fetchQuota 的可选参数：timeoutMs 为本次查询的超时（毫秒），baseUrl 为当前模型端点，queryMode 为手动指定的查询方式 */
 export interface QuotaFetchOptions {
   timeoutMs?: number;
+  baseUrl?: string;
+  queryMode?: string;
 }
 
 /** 取本次查询应使用的超时（毫秒）：非法值回落到默认 */
@@ -24,7 +44,14 @@ export function quotaTimeout(opts?: QuotaFetchOptions): number {
   return typeof t === "number" && Number.isFinite(t) && t > 0 ? t : DEFAULT_QUOTA_TIMEOUT_MS;
 }
 
-/** 套餐段格式化上下文：样式与各项精度由用户当前配置注入 */
+export type BalanceUnit = "credits" | "cny" | "usd";
+
+export function formatBalanceValue(value: number, digits: number, unit: BalanceUnit = "usd"): string {
+  const sym = unit === "credits" ? "◈" : unit === "cny" ? "¥" : "$";
+  return formatAmount(value, digits, sym);
+}
+
+/** 套餐段格式化上下文：样式、各项精度与展示内容开关由用户当前配置注入 */
 export interface PlanFormatContext {
   /** 套餐展示样式（紧凑 / 倒计时） */
   style: QuotaStyle;
@@ -32,6 +59,10 @@ export interface PlanFormatContext {
   percentDigits: number;
   /** 套餐余额金额小数位 */
   amountDigits: number;
+  /** 套餐余额展示单位（积分 / 人民币 / 美刀） */
+  balanceUnit?: BalanceUnit;
+  /** 套餐展示内容开关 */
+  content?: Partial<Record<QuotaContentKey, boolean>>;
 }
 
 /** 配额展示样式（对应展示配置里的 quotaStyle） */
@@ -52,21 +83,18 @@ export interface TokenPlan {
   apiKeyEnv: string;
   /** 仅适用 matchProviders，凭据交给 Pi 的 OAuth 流程读取与续期。 */
   requiresOAuth?: boolean;
-  /** 凭据来自登录态（网页登录 Cookie 等），而非环境变量 API key。 */
-  needsLogin?: boolean;
-  /** 登录态套餐的凭据读取（各套餐自备，如读 cookie 文件）；空则视为无凭据。 */
-  readCredential?: () => string | null;
+  /** 可选查询方式列表（有多种查询路线时提供给用户手动选择或自动探测） */
+  queryModes?: readonly { id: string; label: string }[];
+  /** 展示形态：window=仅窗口倒计时样式；balance=仅余额单位；both=两者皆支持 */
+  styleKind?: "window" | "balance" | "both";
+  /** 当前套餐支持配置的展示内容项（默认 ["interval5h", "weekly7d"]） */
+  supportedContents?: readonly QuotaContentKey[];
   baseUrl: string;
   quotaPath: string;
   authHeader: (key: string) => Record<string, string>;
   fetchQuota: (plan: TokenPlan, key: string, opts?: QuotaFetchOptions) => Promise<any>;
   /** 样式与精度来自用户当前的展示配置，由调用方（index）注入 */
   format: (data: any, ctx: PlanFormatContext) => { modelPrefix: string; display: string; color: QuotaColor };
-}
-
-/** 标记为静默错误：调用方遇到它直接隐藏该段，不在 footer 报错 */
-export function silentError(message: string): Error {
-  return Object.assign(new Error(message), { silent: true });
 }
 
 /** 剩余百分比 → 颜色阈值（<20 红、<50 黄、其余绿） */
@@ -86,17 +114,27 @@ export function formatTokenPlanDisplay(
   style: QuotaStyle = "with-clock-7d",
   percentDigits = 0,
   /** 月度余额（with-balance 样式用）；null/undefined 或 0 时该段整段省略 */
-  balance?: { amount: number; digits: number } | null,
+  balance?: { amount: number; digits: number; unit?: BalanceUnit } | null,
+  content?: Partial<Record<QuotaContentKey, boolean>>,
 ): string {
   const pct = (value: number | null) => value === null ? "—" : formatPercent(value, percentDigits);
-  /** 余额前缀：仅 with-balance 且金额为正时显示 */
+  const show5h = content?.interval5h ?? true;
+  const show7d = content?.weekly7d ?? true;
+  const showBal = content?.balance ?? true;
+  // 防止用户把 5h 与 7d 全取消导致整段消失：全关时保底展示 5h
+  const render5h = show5h || !show7d;
+  const render7d = show7d;
+
+  /** 余额前缀：仅 with-balance 且允许显示余额且金额为正时显示 */
   const balancePrefix = (): string =>
-    balance && balance.amount > 0 ? `${formatAmount(balance.amount, balance.digits, "$")} ` : "";
+    showBal && balance && balance.amount > 0
+      ? `${formatBalanceValue(balance.amount, balance.digits, balance.unit ?? "usd")} `
+      : "";
   const formatClock = (resetMs?: number | null) => {
     if (!resetMs || resetMs <= 0) return "";
     const diff = resetMs - Date.now();
     return diff > 0 && diff < 30 * 24 * 60 * 60 * 1000
-      ? ` ⏱ ${formatDuration(diff)}`
+      ? ` ◷ ${formatDuration(diff)}`
       : "";
   };
   /** 只显示最大单位（6d / 4h / 50m）——状态栏空间紧张时最清爽 */
@@ -104,39 +142,46 @@ export function formatTokenPlanDisplay(
     if (!resetMs || resetMs <= 0) return "";
     const diff = resetMs - Date.now();
     return diff > 0 && diff < 30 * 24 * 60 * 60 * 1000
-      ? ` ⏱ ${formatDurationLargest(diff)}`
+      ? ` ◷ ${formatDurationLargest(diff)}`
       : "";
   };
-  const interval = `5h: ${pct(intervalRemaining)}`;
-  const weeklyLabel = "7d";
-  const weekly = `${weeklyLabel}: ${pct(weeklyRemaining)}`;
-  if (style === "compact") return `${interval} ${weekly}`;
+  const interval = render5h ? `5h: ${pct(intervalRemaining)}` : "";
+  const weekly = render7d ? `7d: ${pct(weeklyRemaining)}` : "";
+  const joinParts = (a: string, b: string) => [a, b].filter(Boolean).join(" ");
+
+  if (style === "compact") return joinParts(interval, weekly);
   if (style === "with-balance" || style === "with-balance-largest") {
-    // 余额为空时整段省略，只退化为对应的无余额形态，不留多余空白
     let body: string;
     if (style === "with-balance-largest") {
-      body = `${interval}${formatClockLargest(intervalResetMs)} ${weekly}${formatClockLargest(weeklyResetMs)}`;
+      body = joinParts(
+        interval ? `${interval}${formatClockLargest(intervalResetMs)}` : "",
+        weekly ? `${weekly}${formatClockLargest(weeklyResetMs)}` : "",
+      );
     } else {
-      const resets = [intervalResetMs, weeklyResetMs].filter(
+      const resets = [render5h ? intervalResetMs : null, render7d ? weeklyResetMs : null].filter(
         (value): value is number => typeof value === "number" && value > Date.now(),
       );
       const nearest = resets.length > 0 ? Math.min(...resets) : null;
-      body = `${interval} ${weekly}${formatClock(nearest)}`;
+      body = `${joinParts(interval, weekly)}${formatClock(nearest)}`;
     }
     return `${balancePrefix()}${body}`;
   }
   if (style === "largest-unit") {
-    return `${interval}${formatClockLargest(intervalResetMs)} ${weekly}${formatClockLargest(weeklyResetMs)}`;
+    return joinParts(
+      interval ? `${interval}${formatClockLargest(intervalResetMs)}` : "",
+      weekly ? `${weekly}${formatClockLargest(weeklyResetMs)}` : "",
+    );
   }
   if (style === "nearest-clock-7d") {
-    const resets = [intervalResetMs, weeklyResetMs].filter(
+    const resets = [render5h ? intervalResetMs : null, render7d ? weeklyResetMs : null].filter(
       (value): value is number => typeof value === "number" && value > Date.now(),
     );
     const nearest = resets.length > 0 ? Math.min(...resets) : null;
     const clock = formatClock(nearest);
-    return `${interval} ${weekly}${clock}`;
+    return `${joinParts(interval, weekly)}${clock}`;
   }
-  const intervalClock = formatClock(intervalResetMs);
-  const weeklyClock = formatClock(weeklyResetMs);
-  return `${interval}${intervalClock} ${weekly}${weeklyClock}`;
+  return joinParts(
+    interval ? `${interval}${formatClock(intervalResetMs)}` : "",
+    weekly ? `${weekly}${formatClock(weeklyResetMs)}` : "",
+  );
 }

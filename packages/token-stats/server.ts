@@ -123,6 +123,10 @@ export class StatsServer {
     return this.opts.port;
   }
 
+  get listening(): boolean {
+    return this.server?.listening === true;
+  }
+
   getState(): ServerState {
     return { ...this.state };
   }
@@ -201,10 +205,11 @@ export class StatsServer {
     const server = this.server;
     this.server = null;
     if (server) {
-      // 浏览器会复用 keep-alive 连接，只调 close() 时旧连接仍能响应一阵，
-      // 表现为「服务已停但页面还能连上」。先断开全部连接再关闭。
-      (server as { closeAllConnections?: () => void }).closeAllConnections?.();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      // 先停止接受连接，让正在返回的关闭确认正常发送完。
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeIdleConnections?.();
+      });
     }
   }
 
@@ -308,12 +313,10 @@ export class StatsServer {
         return;
       }
       if (route === "POST /api/shutdown") {
-        // 真正停止服务：关掉自动统计并释放端口。
-        // 必须先回包再关闭，否则页面拿不到确认、只看到连接中断。
-        const finalState = this.getState();
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: true, state: finalState, stopped: true }));
-        setTimeout(() => { void this.close().catch(() => {}); }, 60);
+        res.setHeader("Connection", "close");
+        const closing = this.close();
+        json(res, 200, { ok: true, state: this.getState(), stopped: true });
+        await closing;
         return;
       }
       if (route === "POST /api/run-now") {

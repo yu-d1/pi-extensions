@@ -2,9 +2,7 @@
  * 套餐配额查询 —— Command Code（GO 套餐）
  * /alpha/billing/credits：5h / 7d 用量窗口 + 月度余额。
  *
- * 凭据说明：GO 登录写入 auth.json 的 commandcodego 条目，
- * access 与 refresh 是同一个长期 key（expires 在十年后），不是真正的 OAuth，
- * 因此无需像 kimi 那样自行刷新 token，resolveApiKey 的 2a 分支直接可用。
+ * GO 登录凭据由 Pi 按 commandcodego 供应商读取和管理。
  */
 
 import type { QuotaFetchOptions, TokenPlan } from "./shared";
@@ -48,6 +46,8 @@ export const commandCodeGoPlan: TokenPlan = {
   id: "commandcodego",
   name: "Command Code (GO 套餐)",
   matchProviders: ["commandcodego"],
+  styleKind: "both",
+  supportedContents: ["interval5h", "weekly7d", "balance"],
   /** 凭据在 auth.json（pi 的 /login 写入），没有对应的环境变量 */
   apiKeyEnv: "",
   baseUrl: "https://api.commandcode.ai",
@@ -74,7 +74,9 @@ export const commandCodeGoPlan: TokenPlan = {
     const intervalRemaining = fiveHour?.remaining ?? 100;
     const weeklyRemaining = weekly?.remaining ?? 100;
     const rawBalance = parseBalance(data);
-    const balance = rawBalance ? { amount: rawBalance.amount, digits: ctx.amountDigits } : null;
+    const balance = rawBalance
+      ? { amount: rawBalance.amount, digits: ctx.amountDigits, unit: ctx.balanceUnit ?? "usd" }
+      : null;
     return {
       modelPrefix: "",
       display: formatTokenPlanDisplay(
@@ -85,6 +87,7 @@ export const commandCodeGoPlan: TokenPlan = {
         ctx.style,
         ctx.percentDigits,
         balance,
+        ctx.content,
       ),
       color: quotaColor(intervalRemaining, weeklyRemaining),
     };

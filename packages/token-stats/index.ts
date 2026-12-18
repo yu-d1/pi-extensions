@@ -21,27 +21,21 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { Container, Input, Key, Text, fuzzyFilter, matchesKey, Spacer, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import {
-  appendFile,
-  mkdir,
-  readFile,
-  readdir,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { BUILTIN_PLANS, bindMimoFeedback, checkLoginPlanPrereq, DEFAULT_QUOTA_TIMEOUT_MS, mimoLog, resetMimoLoginBackoff } from "./plans";
-import type { PlanFormatContext, QuotaStyle, TokenPlan } from "./plans";
+import { existsSync } from "node:fs";
+import { BUILTIN_PLANS, DEFAULT_QUOTA_CONTENT, DEFAULT_QUOTA_TIMEOUT_MS, formatBalanceValue } from "./plans";
+import type { BalanceUnit, PlanFormatContext, QuotaContentKey, QuotaStyle, TokenPlan } from "./plans";
 import type { TokenPrecision } from "./format";
 import {
   UNKNOWN_MODEL_KEY,
   addUsageToBucket,
   bucketPromptTokens,
   calcCacheHitRate,
-  detectInputScope,
+  resolveInputScope,
   createEmptyBucket,
   formatAmount,
   formatDuration,
@@ -56,15 +50,12 @@ import {
 import type { InputScope, ModelKey, TokenBucket, UsageDelta } from "./format";
 import { REPORT_HTML_PATH, rebuildDay, writeReportData } from "./report";
 import { formatBytes, isEmpty, listAllDates, planPurge, runPurge } from "./purge";
-import { DEFAULT_PORT, MIN_INTERVAL_MS, StatsServer } from "./server";
+import { DEFAULT_PORT, StatsServer } from "./server";
+import {
+  appendRaw, daysAgo, getDateStr, loadRawRecords, recordDate,
+  recordModelKey, type RawRecord,
+} from "./storage";
 export type { QuotaStyle } from "./plans";
-
-// ── 路径 ──────────────────────────────────────────────────
-
-const LOGS_DIR = join(homedir(), ".pi/agent/extensions/token-stats-logs");
-const RAW_DIR = join(LOGS_DIR, "raw");
-const HOURLY_DIR = join(LOGS_DIR, "hourly");
-const DAILY_FILE = join(LOGS_DIR, "daily", "daily.jsonl");
 
 // ── 常量 ──────────────────────────────────────────────────
 
@@ -76,39 +67,7 @@ const MAX_REASONABLE_TOKEN_SPEED = 1000;
 
 // ── 类型 ──────────────────────────────────────────────────
 
-interface TurnStats {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  tokensPerSec: number;
-  cacheHitRate: number;
-  model: string;
-  firstTokenLatency: number; // 首 token 延迟（毫秒）
-  wordCount: number;         // 输出词数（中日韩按字 + 其他按词）
-  cost: number;              // 本轮花费（美元）
-  liveTokenSpeed: number | null; // 流式 rolling window 速率
-}
-
-/**
- * 落盘的逐轮记录：按模型归类统计的唯一数据源。
- * model 形如 `provider/modelId`（首版就有，最完整）；provider/modelId 是后加的显式字段。
- */
-interface RawRecord extends TurnStats {
-  ts: string;
-  session: string;
-  provider?: string;
-  modelId?: string;
-  /**
-   * 该轮 input 字段是否已包含缓存。
-   *
-   * 不同 provider 的 Anthropic 兼容端点行为不一致：有的（标准）把 input 当纯新增，
-   * 有的（实测 minimax、commandcodego）把 input 当含缓存的总量。判定后落盘，
-   * 避免每轮重新推断——推断需要「上一轮 input」，而聚合时顺序可能已被打乱。
-   * 缺省视为 exclusive（与 pi-ai 的 OpenAI 通道一致，也是历史数据的实际口径）。
-   */
-  inputScope?: InputScope;
-}
+type TurnStats = Omit<RawRecord, "ts" | "session" | "provider" | "modelId" | "scopeVersion" | "inputScope">;
 
 /** 按模型归类的累计量（会话、时间窗口、报表都复用它） */
 interface ModelUsage {
@@ -118,17 +77,8 @@ interface ModelUsage {
   sumTokensPerSec: number;
 }
 
-interface HourlyRecord {
-  date: string;
+interface HourlyRecord extends DailyRecord {
   hour: number;
-  count: number;
-  sumInput: number;
-  sumOutput: number;
-  sumCacheRead: number;
-  sumCacheWrite: number;
-  sumTokensPerSec: number;
-  /** 历史遗留字段（算术平均，展示已改用加权口径），仅为兼容旧文件保留 */
-  avgCacheHitRate: number;
 }
 
 interface DailyRecord {
@@ -139,23 +89,18 @@ interface DailyRecord {
   sumCacheRead: number;
   sumCacheWrite: number;
   sumTokensPerSec: number;
-  /** 历史遗留字段（算术平均，展示已改用加权口径），仅为兼容旧文件保留 */
-  avgCacheHitRate: number;
 }
 interface TokenConfig {
   providerPlans: Record<string, string | null>;
+  providerQueryModes?: Record<string, string>;
+  providerBalanceUnits?: Record<string, BalanceUnit>;
   ttl: number;
   /** 套餐配额查询的单次请求超时（毫秒） */
   quotaTimeoutMs: number;
 }
 
-interface QuotaCache {
-  [planId: string]: {
-    fetchedAt: number;
-    ttl: number;
-    data: any;
-  };
-}
+// 只在当前会话缓存，防止不同实例、不同供应商交叉复用或覆盖额度。
+const quotaCache = new Map<string, { fetchedAt: number; data: any }>();
 
 export type ContextStyle = "pct-window" | "used-window" | "pct" | "used" | "bar";
 export type SpeedStyle = "t/s" | "tok/s" | "T/s" | "liveAt";
@@ -168,7 +113,7 @@ export type DisplayKey =
   | "cacheHit"    // 缓存命中率
   | "speed"       // 速度（tok/s）
   | "latency"     // 首 token 延迟（TTFT）
-  | "context"     // 容量（🧠 ctx%）
+  | "context"     // 容量（ctx）
   | "quota"       // 套餐余量（样式由 quotaStyle 决定）
   | "thinking"    // 思考强度（TH）
   | "elapsed";    // 会话时长（T+）
@@ -184,11 +129,15 @@ export interface PrecisionConfig {
   balanceAmount: 1 | 2;
 }
 
+export type QuotaPosition = "top" | "bottom";
+
 export interface DisplayConfig {
   items: Record<DisplayKey, boolean>;
   contextStyle: ContextStyle;
   speedStyle: SpeedStyle;
   quotaStyle: QuotaStyle;
+  quotaPosition: QuotaPosition;
+  quotaContent: Record<QuotaContentKey, boolean>;
   precision: PrecisionConfig;
 }
 
@@ -205,6 +154,7 @@ interface TurnSnapshot extends TokenBucket {
   modelKey: ModelKey;
   tokensPerSec: number;
   cacheHitRate: number | null;
+  firstTokenLatency?: number;
   at: number;
 }
 
@@ -258,7 +208,7 @@ function resetSessionStats() {
   stats.lastTurnByModel = new Map();
   stats.accountedUsageKeys = new Set();
   stats.lastTokensPerSec = 0;
-  scopeEvidenceCache.clear();
+  resetLiveState();
 }
 
 /** 当前模型键：优先用 ctx 里的模型，缺失时回退到已记住的激活模型 */
@@ -356,17 +306,7 @@ function countWords(text: string): number {
   return count;
 }
 
-function getDateStr(ts = Date.now()): string {
-  return new Date(ts).toISOString().slice(0, 10);
-}
 
-function getHour(ts = Date.now()): number {
-  return new Date(ts).getHours();
-}
-
-function getISO(ts = Date.now()): string {
-  return new Date(ts).toISOString();
-}
 
 function formatUserPath(cwd: string): string {
   const home = homedir();
@@ -463,15 +403,14 @@ function buildMetricSegments(theme: ExtensionContext["ui"]["theme"], ctx: Extens
     }
     if (cfg.cacheHit) {
       // CH% 只算当前模型（跨模型算平均命中率没有工程意义）
-      // 切到还没用过的模型时没有分母，命中率按 0% 显示并保持该段不消失
-      const cumCH = calcCacheHitRate(modelBucket) ?? 0;
-      const chColor = cumCH >= 80 ? ok : cumCH >= 50 ? (s: string) => s : warn;
+      const cumCH = calcCacheHitRate(modelBucket);
+      const chColor = cumCH === null ? dim : cumCH >= 80 ? ok : cumCH >= 50 ? (s: string) => s : warn;
       const lastTurn = stats.activeModelKey ? stats.lastTurnByModel.get(stats.activeModelKey) : undefined;
       const lastCH = lastTurn?.cacheHitRate ?? null;
       // 累计命中率尚可但最新一轮跌得很惨 → 前缀缓存断了（Prefix Break）
-      const brokenPrefix = cumCH >= 60 && lastCH !== null && lastCH < 20;
+      const brokenPrefix = cumCH !== null && cumCH >= 60 && lastCH !== null && lastCH < 20;
       const label = brokenPrefix ? warn("CH!") : dim("CH");
-      segParts.push(`${label} ${chColor(formatPercent(cumCH, P.cacheHitPercent))}`);
+      segParts.push(`${label} ${chColor(cumCH === null ? "--" : formatPercent(cumCH, P.cacheHitPercent))}`);
       if (brokenPrefix && lastCH !== null) {
         segParts.push(warn(`↓${formatPercent(lastCH, P.cacheHitPercent)}`));
       }
@@ -483,30 +422,30 @@ function buildMetricSegments(theme: ExtensionContext["ui"]["theme"], ctx: Extens
     push(segParts.join(" "), 1);
   }
 
-  // ── 速度 ⚡（核心）──────────────────────────────────
+  // ── 速度（核心）──────────────────────────────────
   if (cfg.speed) {
     const liveSpeed = getRollingLiveTokenSpeed();
     const displaySpeed = liveSpeed !== null ? liveSpeed : stats.lastTokensPerSec;
-    // 还没有任何输出时不显示 ⚡-- （无数据不是速度为零）
+    // 还没有任何输出时不显示 -- （无数据不是速度为零）
     if (displaySpeed > 0) {
       const speedNum = ok(formatSpeed(displaySpeed, P.speed));
       const speedStyle = displayConfig.speedStyle ?? "t/s";
       switch (speedStyle) {
         case "tok/s":
-          push(`⚡${speedNum} tok/s`, 0);
+          push(`${speedNum} tok/s`, 0);
           break;
         case "T/s":
-          push(`⚡${speedNum} T/s`, 0);
+          push(`${speedNum} T/s`, 0);
           break;
         case "liveAt":
           if (stats.streaming && liveSpeed !== null) {
-            push(`⚡${formatTokens(stats.liveEstimatedTokens, P.token)}@${speedNum}`, 0);
+            push(`${formatTokens(stats.liveEstimatedTokens, P.token)}@${speedNum}`, 0);
           } else {
-            push(`⚡${speedNum} t/s`, 0);
+            push(`${speedNum} t/s`, 0);
           }
           break;
         default:
-          push(`⚡${speedNum} t/s`, 0);
+          push(`${speedNum} t/s`, 0);
           break;
       }
     }
@@ -518,7 +457,7 @@ function buildMetricSegments(theme: ExtensionContext["ui"]["theme"], ctx: Extens
     push(level === "off" ? dim("TH off") : theme.fg("accent", `TH ${level}`), 2);
   }
 
-  // ── 上下文占用 🧠（核心）───────────────────────────
+  // ── 上下文占用 ctx（核心）───────────────────────────
   if (cfg.context) {
     try {
       const cu = ctx.getContextUsage();
@@ -555,167 +494,70 @@ function buildMetricSegments(theme: ExtensionContext["ui"]["theme"], ctx: Extens
               : ctxPercent < 85 ? warn
                 : (s: string) => theme.fg("error", s)
         : dim;
-      push(`${muted("🧠")} ${ctxColor(ctxStr)}`, 0);
+      push(`${muted("ctx")} ${ctxColor(ctxStr)}`, 0);
     } catch { /* ignore */ }
   }
 
-  // ── 套餐用量（核心）：provider 变化时后台强制刷新 ──
-  const curProvider = ctx.model?.provider ?? null;
-  if (curProvider !== lastQuotaProvider) {
-    // 跨 provider 切换：force refresh（绕过缓存，避免 P7）
-    if (lastQuotaProvider !== null || curProvider !== null) {
-      const signal = sessionLifetime?.signal;
-      setTimeout(() => {
-        if (!signal || signal.aborted) return;
-        refreshQuotaOnce(ctx, true)
-          .then(() => { if (!signal.aborted) requestFooterRender?.(); })
-          .catch(() => { /* ctx 已失效（session 被替换），忽略 */ });
-      }, 0);
+  // ── 套餐用量：开启显示且 provider 变化时后台刷新 ──
+  if (cfg.quota) {
+    if (detectAndHandleProviderChange(ctx)) refreshQuotaInBackground(ctx);
+    if (displayConfig.quotaPosition !== "bottom") {
+      push(formatQuotaSegment(theme, ctx), 0);
     }
-    lastQuotaProvider = curProvider;
-  }
-  if (cfg.quota && quotaState && quotaState.display) {
-    const qColor = quotaState.color === "ok" ? ok
-      : quotaState.color === "warn" ? warn
-        : quotaState.color === "err" ? (s: string) => theme.fg("error", s)
-          : muted;
-    const prefix = quotaState.modelPrefix ? quotaState.modelPrefix + " " : "";
-    // 样式（紧凑 / 倒计时）已由套餐的 quotaStyle 决定，这里整段显示
-    push(qColor(prefix + quotaState.display), 0);
   }
 
   return segs;
 }
 
+function formatQuotaSegment(theme: ExtensionContext["ui"]["theme"], ctx: ExtensionContext): string {
+  const curProvider = ctx.model?.provider ?? null;
+  if (!displayConfig.items.quota || !quotaState || quotaState.provider !== curProvider || !quotaState.display) {
+    return "";
+  }
+  const qColor = quotaState.color === "ok" ? (s: string) => theme.fg("success", s)
+    : quotaState.color === "warn" ? (s: string) => theme.fg("warning", s)
+      : quotaState.color === "err" ? (s: string) => theme.fg("error", s)
+        : (s: string) => theme.fg("muted", s);
+  const prefix = quotaState.modelPrefix ? quotaState.modelPrefix + " " : "";
+  return qColor(prefix + quotaState.display);
+}
+
 let requestFooterRender: (() => void) | null = null;
 
-// ── 日志持久化 ───────────────────────────────────────────
+// ── 日志汇总 ─────────────────────────────────────────────
 
-async function ensureDir(dir: string) {
-  await mkdir(dir, { recursive: true });
-}
-
-async function appendRaw(record: RawRecord) {
-  await ensureDir(RAW_DIR);
-  const file = join(RAW_DIR, `${record.ts.slice(0, 10)}.jsonl`);
-  await appendFile(file, JSON.stringify(record) + "\n", "utf-8");
-}
-
-/**
- * 从逐轮记录解析模型键。
- * 优先用显式 provider/modelId；缺失时回退解析 model 字段（首版就有，覆盖最全）。
- * modelId 自己可能含 "/"（如 deepseek/deepseek-v4.1-flash），所以只按第一个 "/" 切。
- */
-function recordModelKey(record: Partial<RawRecord>): ModelKey {
-  if (record.provider || record.modelId) return getModelKey(record.provider, record.modelId);
-  const raw = (record.model ?? "").trim();
-  return raw.includes("/") ? raw : UNKNOWN_MODEL_KEY;
-}
-
-/** 把一轮消耗并入时间窗口聚合（hourly / daily 共用） */
-function mergePeriodRecord(
-  target: HourlyRecord | DailyRecord,
-  record: RawRecord,
-): void {
-  const prevCount = Number(target.count) || 0;
-  const newCount = prevCount + 1;
-  const prevAvg = Number(target.avgCacheHitRate) || 0;
-
-  // 与 groupByModel 同口径归一，否则 daily/hourly 的总量会比 raw 明细偏大
+function mergePeriodRecord(target: DailyRecord, record: RawRecord): void {
   const usage = recordUsage(record);
-  target.count = newCount;
+  target.count++;
   target.sumInput += usage.input;
   target.sumOutput += usage.output;
   target.sumCacheRead += usage.cacheRead;
   target.sumCacheWrite += usage.cacheWrite;
-  target.sumTokensPerSec += record.tokensPerSec;
-  // 历史遗留字段（展示已改用加权口径），继续维护仅为兼容旧版本读取
-  target.avgCacheHitRate = (prevAvg * prevCount + record.cacheHitRate) / newCount;
+  target.sumTokensPerSec += Number(record.tokensPerSec) || 0;
 }
 
-/** 新建一个时间窗口记录 */
-function createPeriodRecord(date: string, record: RawRecord): HourlyRecord | DailyRecord {
-  const empty: HourlyRecord | DailyRecord = {
-    date,
-    count: 0,
-    sumInput: 0,
-    sumOutput: 0,
-    sumCacheRead: 0,
-    sumCacheWrite: 0,
-    sumTokensPerSec: 0,
-    avgCacheHitRate: 0,
-  };
-  mergePeriodRecord(empty, record);
-  return empty;
-}
-
-async function updateHourly(record: RawRecord) {
-  await ensureDir(HOURLY_DIR);
-  const date = record.ts.slice(0, 10);
-  const hour = new Date(record.ts).getHours();
-  const file = join(HOURLY_DIR, `${date}.jsonl`);
-
-  let lines: string[] = [];
-  try {
-    lines = (await readFile(file, "utf-8")).trim().split("\n").filter(Boolean);
-  } catch {
-    // 文件不存在
+/** 从同一批明细生成汇总和模型行，不再让多个进程覆盖共享聚合文件。 */
+function dailyRecords(raw: RawRecord[]): DailyRecord[] {
+  const days = new Map<string, DailyRecord>();
+  for (const record of raw) {
+    const date = recordDate(record);
+    let day = days.get(date);
+    if (!day) {
+      day = { date, count: 0, sumInput: 0, sumOutput: 0, sumCacheRead: 0, sumCacheWrite: 0, sumTokensPerSec: 0 };
+      days.set(date, day);
+    }
+    mergePeriodRecord(day, record);
   }
-
-  const records: HourlyRecord[] = lines.map((l) => JSON.parse(l));
-  const idx = records.findIndex(
-    (r) => r.date === date && r.hour === hour,
-  );
-
-  if (idx >= 0) {
-    mergePeriodRecord(records[idx], record);
-  } else {
-    records.push({ ...(createPeriodRecord(date, record) as HourlyRecord), hour });
-  }
-
-  await writeFile(
-    file,
-    records.map((r) => JSON.stringify(r)).join("\n") + "\n",
-    "utf-8",
-  );
-}
-
-async function updateDaily(record: RawRecord) {
-  await ensureDir(join(LOGS_DIR, "daily"));
-  const date = record.ts.slice(0, 10);
-
-  let lines: string[] = [];
-  try {
-    lines = (await readFile(DAILY_FILE, "utf-8")).trim().split("\n")
-      .filter(Boolean);
-  } catch {
-    // 文件不存在
-  }
-
-  const records: DailyRecord[] = lines.map((l) => JSON.parse(l));
-  const idx = records.findIndex((r) => r.date === date);
-
-  if (idx >= 0) {
-    mergePeriodRecord(records[idx], record);
-  } else {
-    records.push(createPeriodRecord(date, record) as DailyRecord);
-  }
-
-  await writeFile(
-    DAILY_FILE,
-    records.map((r) => JSON.stringify(r)).join("\n") + "\n",
-    "utf-8",
-  );
+  return [...days.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
 
 // ── 当天分片自动重建 ────────────────────────────────────
-// 分片化之后「重建今天」只需读当天一个 raw 文件，通常几毫秒，
-// 所以可以挂在 agent_end 上自动跑，日常对话产生的数据无需再手动执行 /stats html。
-// 仍做节流：连续多轮对话时没必要每轮都写文件，攒一会儿一次性重建即可。
+// 对话结束后按本地日更新网页分片。
 
 const SHARD_REBUILD_INTERVAL_MS = 30_000;
 let shardRebuildTimer: ReturnType<typeof setTimeout> | null = null;
 let shardRebuildAt = 0;
+const pendingReportDates = new Set<string>();
 
 /**
  * 自动统计总开关。
@@ -742,8 +584,15 @@ function scheduleShardRebuild(): void {
   shardRebuildTimer = setTimeout(() => {
     shardRebuildTimer = null;
     shardRebuildAt = Date.now();
-    // 失败不影响对话：报表数据是旁路功能，不能因为写文件出错就报错给用户
-    void rebuildDay().catch(() => {});
+    // 按实际落盘日刷新，避免跨午夜或节流延迟漏掉前一天的最后几轮。
+    const dates = [...pendingReportDates];
+    pendingReportDates.clear();
+    void (async () => {
+      for (const date of dates) {
+        if (!autoStatsEnabled) break;
+        try { await rebuildDay(date); } catch { pendingReportDates.add(date); }
+      }
+    })();
   }, wait);
   // 不阻止进程退出
   (shardRebuildTimer as { unref?: () => void }).unref?.();
@@ -766,7 +615,7 @@ async function ensureStatsServer(
   notify?: (text: string) => void,
 ): Promise<StatsServer | null> {
   if (signal.aborted) return null;
-  if (statsServer) return statsServer;
+  if (statsServer?.listening) return statsServer;
   if (statsServerStarting) return statsServerStarting;
 
   statsServerStarting = (async () => {
@@ -806,216 +655,33 @@ async function ensureStatsServer(
   return statsServerStarting;
 }
 
-/**
- * 某模型的口径证据：累计 input 与累计 cacheRead。
- *
- * 口径（input 含不含缓存）是 provider+model 的固有属性，用**整体比值**判定最稳：
- *   - inclusive：input 已含缓存 → cacheRead 恒 ≤ input，比值恒 < 1
- *   - exclusive：input 是纯新增 → 缓存命中量随会话变长迅速超过新增，比值可达数十倍
- * 而「cacheRead ≈ 上一轮 input」的逐轮判据依赖参照物，同会话切模型时参照物
- * 极易取成别的模型，一次误判又会落盘沿用到后续轮次与后续日期，误差层层传播。
- */
-interface ScopeEvidence {
-  input: number;
-  cacheRead: number;
-}
-
-function newScopeEvidence(): ScopeEvidence {
-  return { input: 0, cacheRead: 0 };
-}
-
-/** 把一轮的量并入口径证据（非正数忽略） */
-function addScopeEvidence(evidence: ScopeEvidence, input: number, cacheRead: number): void {
-  if (Number.isFinite(input) && input > 0) evidence.input += input;
-  if (Number.isFinite(cacheRead) && cacheRead > 0) evidence.cacheRead += cacheRead;
-}
-
-/** 从落盘记录累积某模型的口径证据（只看今天与昨天：一次会话极少跨更多天） */
-async function modelScopeEvidence(modelKey: ModelKey): Promise<ScopeEvidence> {
-  const evidence = newScopeEvidence();
-  for (const date of [getDateStr(), getDateStr(Date.now() - 86400000)]) {
-    let text: string;
-    try {
-      text = await readFile(join(RAW_DIR, `${date}.jsonl`), "utf-8");
-    } catch {
-      continue;
-    }
-    for (const line of text.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const prev = JSON.parse(trimmed) as RawRecord;
-        // 老记录可能只有 model 字段，recordModelKey 会回退解析
-        if (recordModelKey(prev) !== modelKey) continue;
-        addScopeEvidence(evidence, Number(prev.input) || 0, Number(prev.cacheRead) || 0);
-      } catch {
-        continue;
-      }
-    }
-  }
-  return evidence;
-}
-
-/**
- * 会话内的口径证据缓存（≠ 判定结论缓存）。
- *
- * 只缓存“已有的量”，每轮重新按累计比值判定，**不锁定结论**：
- * exclusive 模型在会话前几轮缓存量还小时比值接近 1，过早锁定会把它粘死成
- * inclusive。重新判定则随证据增长自动纠正，代价只是每轮一次除法。
- */
-const scopeEvidenceCache = new Map<ModelKey, ScopeEvidence>();
-
-/**
- * 判定某模型本轮的 input 口径。
- *
- * 证据 = 落盘的今天/昨天同模型记录 + 本轮（本条尚未落盘）。
- * 判不出时返回 null（未知），由调用方保持未知，而不是硬断言成 exclusive。
- */
-async function resolveUsageScope(
-  provider: string,
-  modelId: string,
-  turnInput: number,
-  turnCacheRead: number,
-): Promise<InputScope | null> {
-  const key = getModelKey(provider, modelId);
-  let evidence = scopeEvidenceCache.get(key);
-  if (!evidence) {
-    evidence = await modelScopeEvidence(key);
-    scopeEvidenceCache.set(key, evidence);
-  }
-  const scope = detectInputScope(
-    evidence.input + turnInput,
-    evidence.cacheRead + turnCacheRead,
-  );
-  // 无论判没判出，本轮都要计入证据，供后续轮次与明天的新会话使用
-  addScopeEvidence(evidence, turnInput, turnCacheRead);
-  return scope ?? null;
-}
 
 async function persistTurn(
   record: TurnStats,
   sessionId: string,
   provider: string,
   modelId: string,
-  knownScope?: InputScope,
+  inputScope: InputScope,
 ) {
-  // 口径由调用方（message_end）统一判定后传入，这里不再重复推断：
-  // 同一轮判两次不但白花 IO，两次结论不一致时还会互相矛盾。
-  // raw 存的是 provider 原始口径（未归一），归一化只发生在读取阶段，
-  // 所以即使这里的标记存疑，历史数据也不会被写坏。
   const raw: RawRecord = {
     ...record,
-    ts: getISO(),
+    ts: new Date().toISOString(),
     session: sessionId,
     provider,
     modelId,
-    inputScope: knownScope,
+    inputScope,
+    scopeVersion: 2,
   };
   await appendRaw(raw);
-  await updateHourly(raw);
-  await updateDaily(raw);
+  if (autoStatsEnabled) pendingReportDates.add(recordDate(raw));
 }
 
-// ── 逐轮明细读取（按模型归类统计的数据源） ───────────────
-// 模型维度不落在 hourly/daily 聚合里：那需要逐日累积，漏跑一天就永远是空的。
-// raw 是逐轮落盘的事实源，天然带 model，且文件名就是日期，区间查询可预筛。
-
-/** 读取日期区间 [from, to] 内的逐轮记录（用文件名预筛，不解析无关文件） */
-async function loadRawRecords(from: string, to: string): Promise<RawRecord[]> {
-  let names: string[];
-  try {
-    names = await readdir(RAW_DIR);
-  } catch {
-    return [];
-  }
-
-  const files = names
-    .filter((n) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n))
-    .map((n) => n.slice(0, 10))
-    .filter((d) => d >= from && d <= to)
-    .sort();
-
-  const out: RawRecord[] = [];
-  for (const date of files) {
-    let text: string;
-    try {
-      text = await readFile(join(RAW_DIR, `${date}.jsonl`), "utf-8");
-    } catch {
-      continue; // 单个文件读失败不影响整体
-    }
-    for (const line of text.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        out.push(JSON.parse(trimmed) as RawRecord);
-      } catch {
-        // 坏行跳过，不阻断整份报表
-      }
-    }
-  }
-  backfillScope(out);
-  return out;
-}
-
-/**
- * 按模型聚合算出各自的口径，并**覆盖**写回每条记录。
- *
- * 为什么不再相信已落盘的 inputScope：
- *   旧版本的逐轮判据在参照物取错时会写入错误结论（实测把 commandcodego
- *   整天打成 exclusive，总量直接翻倍），而后续代码又拿这个值当事实递归使用，
- *   于是错误越传越远。口径是 model 级属性，用全量累计比值重算必然比
- *   任何单轮猜测都可靠，所以这里一律以重算结果为准。
- *
- * 重算不出（该模型从未命中过缓存）的记录保持原值：旧版可能写对了，
- * 也可能写错了，但没有证据时凭空改反而更糟。
- */
-function backfillScope(records: RawRecord[]): void {
-  // 1. 按模型累计证据（只统计 input>0 且 cacheRead>0 的轮次）
-  const evidence = new Map<ModelKey, ScopeEvidence>();
-  for (const record of records) {
-    const key = recordModelKey(record);
-    let item = evidence.get(key);
-    if (!item) {
-      item = newScopeEvidence();
-      evidence.set(key, item);
-    }
-    addScopeEvidence(item, Number(record.input) || 0, Number(record.cacheRead) || 0);
-  }
-
-  // 2. 逐模型定口径
-  const decided = new Map<ModelKey, InputScope>();
-  for (const [key, item] of evidence) {
-    const scope = detectInputScope(item.input, item.cacheRead);
-    if (scope) decided.set(key, scope);
-  }
-
-  // 3. 回写（口径是模型级属性，同模型每条记录共享同一结论）
-  for (const record of records) {
-    const scope = decided.get(recordModelKey(record));
-    if (scope) record.inputScope = scope;
-  }
-}
-
-/**
- * 解析一条记录的口径。优先用落盘时判定的 inputScope；
- * 老记录没有该字段时由 backfillScope 在读取阶段补齐。
- */
-function resolveScope(record: RawRecord, fallback: InputScope): InputScope {
-  return record.inputScope ?? fallback;
-}
-
-/**
- * 把一条 raw 记录转成标准 TokenBucket 增量。
- *
- * inclusive 口径（provider 返回的 input 已含缓存）必须在这里拆开还原：
- * 否则下游把 input 当「纯新增」，总 prompt 会把缓存算两遍，命中率被钉在 50%。
- * 归一化后 TokenBucket 的语义全库统一，聚合/展示层都不必再关心口径。
- */
-function recordUsage(record: RawRecord, scope?: InputScope): UsageDelta {
+/** 从原始明细恢复标准增量，所有视图使用同一条记录的口径。 */
+function recordUsage(record: RawRecord): Required<UsageDelta> {
   const cacheRead = Number(record.cacheRead) || 0;
   const cacheWrite = Number(record.cacheWrite) || 0;
   const rawInput = Number(record.input) || 0;
-  const effective = resolveScope(record, scope ?? "exclusive");
+  const effective = resolveInputScope(record);
   const input = normalizeInputTokens(rawInput, cacheRead, cacheWrite, effective);
   return {
     input,
@@ -1045,12 +711,7 @@ function groupByModel(records: RawRecord[]): ModelUsage[] {
   );
 }
 
-/** 记录所属日期（ts 为 ISO 字符串，取前 10 位即可） */
-function recordDate(record: RawRecord): string {
-  return typeof record.ts === "string" && record.ts.length >= 10
-    ? record.ts.slice(0, 10)
-    : "";
-}
+
 
 /** 按日期分组（时间报表的模型明细行用） */
 function groupByDate(records: RawRecord[]): Map<string, ModelUsage[]> {
@@ -1092,48 +753,15 @@ async function rebuildFromHistory(ctx: ExtensionContext) {
   const branch = ctx.sessionManager.getBranch();
   resetSessionStats();
 
-  // 遍历 entries 按消息自身的 provider/model 归入各自的桶，同时推算历史速率
   let latestAssistantSpeed: number | null = null;
   let latestModelKey: ModelKey | null = null;
-
-  // ── 阶段一：收集本会话内的历史 usage，并按模型累计口径证据 ────────
-  // 必须先全量收集再判定：口径是模型级属性，用整个会话的累计比值最稳。
-  // 旧版边遍历边用「上一轮 input」作参照，同一个复用的变量会在切模型时
-  // 把上一个模型的量当成参照（历史里混多个模型很常见），必然误判。
-  const usages: Array<{
-    entry: (typeof branch)[number];
-    msg: any;
-    modelKey: ModelKey;
-    rawInput: number;
-    cacheRead: number;
-    cacheWrite: number;
-  }> = [];
-  const evidence = new Map<ModelKey, ScopeEvidence>();
   for (const entry of branch) {
-    if (entry.type !== "message") continue;
-    const msg = (entry as any).message;
-    if (msg.role !== "assistant" || !msg.usage) continue;
+    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+    const msg = entry.message as AssistantMessage;
+    if (!msg.usage) continue;
     const modelKey = getModelKey(msg.provider, msg.model);
-    const rawInput = msg.usage.input ?? 0;
-    const cacheRead = msg.usage.cacheRead ?? 0;
-    let item = evidence.get(modelKey);
-    if (!item) {
-      item = newScopeEvidence();
-      evidence.set(modelKey, item);
-      // 补上该模型今天/昨天已落盘的证据，让冷启动会话也能一次判对
-      const onDisk = await modelScopeEvidence(modelKey);
-      item.input += onDisk.input;
-      item.cacheRead += onDisk.cacheRead;
-      scopeEvidenceCache.set(modelKey, item);
-    }
-    addScopeEvidence(item, rawInput, cacheRead);
-    usages.push({ entry, msg, modelKey, rawInput, cacheRead, cacheWrite: msg.usage.cacheWrite ?? 0 });
-  }
-
-  // 阶段二：按模型口径归一后入账
-  for (const { entry, msg, modelKey, rawInput, cacheRead, cacheWrite } of usages) {
-    const item = evidence.get(modelKey);
-    const scope = detectInputScope(item?.input ?? 0, item?.cacheRead ?? 0) ?? "exclusive";
+    const { input: rawInput = 0, cacheRead = 0, cacheWrite = 0 } = msg.usage;
+    const scope = resolveInputScope({ ...msg.usage, provider: msg.provider, api: msg.api });
     const input = normalizeInputTokens(rawInput, cacheRead, cacheWrite, scope);
 
     const bucket = ensureModelBucket(modelKey);
@@ -1216,18 +844,22 @@ const CONTEXT_STYLE_ITEMS: { value: ContextStyle; label: string; preview: string
   { value: "bar", label: "进度条 + 百分比", preview: "[██░░░░░░] 25%" },
 ];
 const SPEED_STYLE_ITEMS: { value: SpeedStyle; label: string; preview: string }[] = [
-  { value: "t/s", label: "简写 t/s", preview: "⚡77.7 t/s" },
-  { value: "tok/s", label: "完整单位", preview: "⚡77.7 tok/s" },
-  { value: "T/s", label: "大写单位", preview: "⚡77.7 T/s" },
-  { value: "liveAt", label: "流式时带已生成量", preview: "⚡1.2k@77.7" },
+  { value: "t/s", label: "简写 t/s", preview: "77.7 t/s" },
+  { value: "tok/s", label: "完整单位", preview: "77.7 tok/s" },
+  { value: "T/s", label: "大写单位", preview: "77.7 T/s" },
+  { value: "liveAt", label: "流式时带已生成量", preview: "1.2k@77.7" },
 ];
 const QUOTA_STYLE_ITEMS: { value: QuotaStyle; label: string; preview: string }[] = [
   { value: "compact", label: "紧凑（不带倒计时）", preview: "5h: 89% 7d: 72%" },
-  { value: "with-clock-7d", label: "各自带倒计时（精确到分）", preview: "5h: 89% ⏱ 4h15m 7d: 72% ⏱ 2d" },
-  { value: "nearest-clock-7d", label: "仅最近一个倒计时", preview: "5h: 89% 7d: 72% ⏱ 4h15m" },
-  { value: "largest-unit", label: "倒计时只显示最大单位", preview: "5h: 89% ⏱ 4h 7d: 72% ⏱ 2d" },
-  { value: "with-balance", label: "月度余额 + 最近倒计时", preview: "$9.96 5h: 89% 7d: 72% ⏱ 4h15m" },
-  { value: "with-balance-largest", label: "月度余额 + 倒计时最大单位", preview: "$9.96 5h: 89% ⏱ 4h 7d: 72% ⏱ 2d" },
+  { value: "with-clock-7d", label: "各自带倒计时（精确到分）", preview: "5h: 89% ◷ 4h15m 7d: 72% ◷ 2d" },
+  { value: "nearest-clock-7d", label: "仅最近一个倒计时", preview: "5h: 89% 7d: 72% ◷ 4h15m" },
+  { value: "largest-unit", label: "倒计时只显示最大单位", preview: "5h: 89% ◷ 4h 7d: 72% ◷ 2d" },
+  { value: "with-balance", label: "月度余额 + 最近倒计时", preview: "$9.96 5h: 89% 7d: 72% ◷ 4h15m" },
+  { value: "with-balance-largest", label: "月度余额 + 倒计时最大单位", preview: "$9.96 5h: 89% ◷ 4h 7d: 72% ◷ 2d" },
+];
+const QUOTA_POSITION_ITEMS: { value: QuotaPosition; label: string; preview: string }[] = [
+  { value: "top", label: "第一行（指标栏）", preview: "... | 5h: 13% ◷ 3h 7d: 86% ◷ 6d" },
+  { value: "bottom", label: "第二行（插件前）", preview: "~ │ 5h: 13% ◷ 3h 7d: 86% ◷ 6d │ ..." },
 ];
 
 /** 显示内容分组（面板按组展示，组内顺序即 footer 中的顺序） */
@@ -1251,12 +883,35 @@ const DISPLAY_ITEM_NAMES: Record<DisplayKey, string> = {
   elapsed: "会话时长",
 };
 
-/** 套餐段格式化上下文：样式 + 套餐余量百分比位数 + 余额金额位数 */
-function planFormatCtx(): PlanFormatContext {
+const QUOTA_CONTENT_NAMES: Record<QuotaContentKey, string> = {
+  interval5h: "5h 窗口",
+  weekly7d: "7d 周窗口",
+  balance: "剩余额度 / 余额",
+  used: "已用额度",
+  total: "总额度",
+  percent: "剩余百分比",
+};
+
+const BALANCE_UNIT_ITEMS: { value: BalanceUnit; label: string; preview: (digits: number) => string }[] = [
+  { value: "credits", label: "积分 (◈)", preview: (d) => formatBalanceValue(100.5, d, "credits") },
+  { value: "cny", label: "人民币 (¥)", preview: (d) => formatBalanceValue(100.5, d, "cny") },
+  { value: "usd", label: "美刀 ($)", preview: (d) => formatBalanceValue(100.5, d, "usd") },
+];
+
+function defaultBalanceUnit(plan: TokenPlan): BalanceUnit {
+  if (plan.id === "openai-credits") return "credits";
+  if (plan.id === "commandcodego") return "usd";
+  return "cny";
+}
+
+/** 套餐段格式化上下文：样式 + 各项精度 + 余额单位 + 展示内容开关 */
+function planFormatCtx(provider?: string): PlanFormatContext {
   return {
     style: displayConfig.quotaStyle,
     percentDigits: displayConfig.precision.quotaPercent,
     amountDigits: displayConfig.precision.balanceAmount,
+    balanceUnit: provider ? tokenConfig?.providerBalanceUnits?.[provider] : undefined,
+    content: displayConfig.quotaContent,
   };
 }
 
@@ -1269,19 +924,38 @@ function displayItemPreview(key: DisplayKey, cfg: DisplayConfig): string {
     case "input": return "↑" + formatTokens(128400, P.token);
     case "totalTokens": return "Σ" + formatTokens(129204, P.token);
     case "cacheHit": return "CH " + formatPercent(82, P.cacheHitPercent);
-    case "speed": return "⚡" + formatSpeed(77.7, P.speed) + " t/s";
+    case "speed": return formatSpeed(77.7, P.speed) + " t/s";
     case "latency": return "TTFT " + formatLatency(420);
-    case "context": return "🧠 " + formatPercent(5.3, P.contextPercent) + "/" + formatTokens(1000000, P.token);
-    case "quota": return "5h: " + formatPercent(89, P.quotaPercent) + " ⏱ 4h15m";
+    case "context": return "ctx " + formatPercent(5.3, P.contextPercent) + "/" + formatTokens(1000000, P.token);
+    case "quota": return "5h: " + formatPercent(89, P.quotaPercent) + " ◷ 4h15m";
     case "thinking": return "TH high";
     case "elapsed": return "T+" + formatDuration(72 * 60 * 1000);
   }
 }
 
+function groupDigitLabel(values: number[]): string {
+  return values.every((v) => v === values[0]) ? `${values[0]}位` : "混合";
+}
+
 /** 精度摘要（菜单项右侧显示） */
 function precisionSummary(p: PrecisionConfig): string {
   const tokenLabel = p.token === "auto" ? "自适应" : p.token === 0 ? "整数" : "1位";
-  return `${p.contextPercent}位上下文 · CH ${p.cacheHitPercent}位 · 套餐 ${p.quotaPercent}位 · ${tokenLabel}token · ${p.speed}位速率 · ${p.costAmount}/${p.balanceAmount}位金额`;
+  const pctLabel = groupDigitLabel([p.contextPercent, p.cacheHitPercent, p.quotaPercent, p.speed]);
+  const amtLabel = groupDigitLabel([p.costAmount, p.balanceAmount]);
+  return `token ${tokenLabel} · 百分比/速率 ${pctLabel} · 金额 ${amtLabel}`;
+}
+
+function styleLabel<T extends string>(items: { value: T; label: string }[], value: T): string {
+  return items.find((i) => i.value === value)?.label ?? value;
+}
+
+function alignMenuRows(rows: [string, string?][], gap = 4): string[] {
+  const maxLeft = Math.max(0, ...rows.filter(([, r]) => r !== undefined).map(([l]) => visibleWidth(l)));
+  return rows.map(([left, right]) => {
+    if (right === undefined) return left;
+    const pad = Math.max(gap, maxLeft - visibleWidth(left) + gap);
+    return `${left}${" ".repeat(pad)}${right}`;
+  });
 }
 
 /** 样式单选：中文 label + 效果预览，选中即保存并刷新 footer */
@@ -1292,17 +966,429 @@ async function pickStyleOption<T extends string>(
   current: T,
   onPick: (value: T) => Promise<void>,
 ): Promise<void> {
-  const render = (i: { value: T; label: string; preview: string }) =>
-    (current === i.value ? "● " : "○ ") + i.label + "    " + i.preview;
-  const choice = await ctx.ui.select(title, items.map(render));
-  const picked = items.find((i) => render(i) === choice);
+  const options = alignMenuRows(
+    items.map((i) => [(current === i.value ? "● " : "○ ") + i.label, i.preview]),
+  );
+  const choice = await ctx.ui.select(title, options);
+  const idx = choice ? options.indexOf(choice) : -1;
+  const picked = idx >= 0 ? items[idx] : undefined;
   if (picked && picked.value !== current) await onPick(picked.value);
 }
 
-/**
- * 套餐选择：TUI 走带搜索的单选组件（↑↓ 选择、输入即过滤、enter 选中即关闭），
- * 非 TUI 环境退回 select。返回 null = 用户取消。
- */
+async function configureDisplayItems(ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
+  const allDisplayKeys = DISPLAY_GROUPS.flatMap((g) => g.keys);
+  const saveItems = async (items: Record<DisplayKey, boolean>) => {
+    const prevQuota = displayConfig.items.quota;
+    displayConfig = { ...displayConfig, items };
+    await saveDisplayConfig(displayConfig);
+    if (signal.aborted) return;
+    if (!prevQuota && displayConfig.items.quota) refreshQuotaInBackground(ctx);
+    requestFooterRender?.();
+  };
+
+  if (ctx.mode === "tui" && typeof ctx.ui?.custom === "function") {
+    const entries: ToggleEntry[] = DISPLAY_GROUPS.flatMap((g) =>
+      g.keys.map((k) => ({
+        id: k,
+        primary: DISPLAY_ITEM_NAMES[k],
+        badge: displayItemPreview(k, displayConfig),
+        group: g.group,
+      })),
+    );
+    const initialMarked = allDisplayKeys.filter((k) => displayConfig.items[k]);
+    await ctx.ui.custom<string[] | null>(
+      (tui: any, theme: any, keybindings: any, done: (value: string[] | null) => void) =>
+        new ToggleSelectorComponent(
+          tui,
+          {
+            title: "状态栏显示内容",
+            subtitle: "勾选 = 在 footer 中显示该项（右侧为当前精度下的效果）",
+            countLabel: "显示",
+          },
+          entries,
+          initialMarked,
+          keybindings,
+          theme,
+          done,
+          async (ids) => {
+            if (signal.aborted) return;
+            const marked = new Set(ids);
+            await saveItems(
+              Object.fromEntries(allDisplayKeys.map((k) => [k, marked.has(k)])) as Record<DisplayKey, boolean>,
+            );
+          },
+        ),
+    );
+    return;
+  }
+
+  while (!signal.aborted) {
+    const options = alignMenuRows([
+      ...allDisplayKeys.map((k): [string, string] => [
+        `${displayConfig.items[k] ? "[✓]" : "[ ]"} ${DISPLAY_ITEM_NAMES[k]}`,
+        displayItemPreview(k, displayConfig),
+      ]),
+      ["完成"],
+    ]);
+    const choice = await ctx.ui.select("选择要切换显示的项目", options);
+    if (!choice || choice === "完成" || signal.aborted) break;
+    const idx = options.indexOf(choice);
+    if (idx >= 0 && idx < allDisplayKeys.length) {
+      const key = allDisplayKeys[idx];
+      await saveItems({ ...displayConfig.items, [key]: !displayConfig.items[key] });
+    }
+  }
+}
+
+async function configureDisplayStyles(ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
+  while (!signal.aborted) {
+    const choice = await ctx.ui.select("展示样式", alignMenuRows([
+      ["上下文样式", styleLabel(CONTEXT_STYLE_ITEMS, displayConfig.contextStyle)],
+      ["速率样式", styleLabel(SPEED_STYLE_ITEMS, displayConfig.speedStyle)],
+      ["套餐样式", styleLabel(QUOTA_STYLE_ITEMS, displayConfig.quotaStyle)],
+    ]));
+    if (!choice || signal.aborted) return;
+    if (choice.startsWith("上下文样式")) {
+      await pickStyleOption(ctx, "上下文样式", CONTEXT_STYLE_ITEMS, displayConfig.contextStyle, async (v) => {
+        if (signal.aborted) return;
+        displayConfig = { ...displayConfig, contextStyle: v };
+        await saveDisplayConfig(displayConfig);
+        requestFooterRender?.();
+      });
+    } else if (choice.startsWith("速率样式")) {
+      await pickStyleOption(ctx, "速率样式", SPEED_STYLE_ITEMS, displayConfig.speedStyle, async (v) => {
+        if (signal.aborted) return;
+        displayConfig = { ...displayConfig, speedStyle: v };
+        await saveDisplayConfig(displayConfig);
+        requestFooterRender?.();
+      });
+    } else {
+      await pickStyleOption(ctx, "套餐样式", QUOTA_STYLE_ITEMS, displayConfig.quotaStyle, async (v) => {
+        if (signal.aborted) return;
+        displayConfig = { ...displayConfig, quotaStyle: v };
+        await saveDisplayConfig(displayConfig);
+        if (signal.aborted) return;
+        await refreshQuotaOnce(ctx);
+        if (!signal.aborted) requestFooterRender?.();
+      });
+    }
+  }
+}
+
+async function configurePrecision(ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
+  const apply = async (patch: Partial<PrecisionConfig>) => {
+    if (signal.aborted) return;
+    displayConfig = { ...displayConfig, precision: { ...displayConfig.precision, ...patch } };
+    await saveDisplayConfig(displayConfig);
+    if (signal.aborted) return;
+    await refreshQuotaOnce(ctx);
+    if (!signal.aborted) requestFooterRender?.();
+  };
+
+  while (!signal.aborted) {
+    const P = displayConfig.precision;
+    const tokenLabel = P.token === "auto" ? "自适应" : P.token === 0 ? "整数" : "1 位";
+    const pctLabel = groupDigitLabel([P.contextPercent, P.cacheHitPercent, P.quotaPercent, P.speed]);
+    const amtLabel = groupDigitLabel([P.costAmount, P.balanceAmount]);
+    const choice = await ctx.ui.select("数值精度", alignMenuRows([
+      ["token 缩写", "当前 " + tokenLabel],
+      ["百分比与速率", "当前 " + pctLabel],
+      ["金额小数位", "当前 " + amtLabel],
+    ]));
+    if (!choice || signal.aborted) return;
+
+    if (choice.startsWith("token")) {
+      const c = await ctx.ui.select("token 缩写精度", alignMenuRows([
+        ["自适应", formatTokens(128400, "auto")],
+        ["整数", formatTokens(128400, 0)],
+        ["1 位小数", formatTokens(128400, 1)],
+      ]));
+      const next = c ? (c.startsWith("整数") ? 0 : c.startsWith("1 位") ? 1 : "auto") : null;
+      if (next !== null && next !== P.token) await apply({ token: next as TokenPrecision });
+    } else if (choice.startsWith("百分比与速率")) {
+      const c = await ctx.ui.select(
+        "百分比与速率小数位",
+        alignMenuRows([0, 1, 2].map((d): [string, string] => [`${d} 位`, `CH ${formatPercent(82.4, d)} · ${formatSpeed(77.7, d)} t/s`])),
+      );
+      const d = c ? parseInt(c[0], 10) : NaN;
+      if (!Number.isNaN(d)) {
+        const v = d as 0 | 1 | 2;
+        await apply({ contextPercent: v, cacheHitPercent: v, quotaPercent: v, speed: v });
+      }
+    } else {
+      const c = await ctx.ui.select(
+        "金额小数位",
+        alignMenuRows([1, 2].map((d): [string, string] => [`${d} 位`, formatAmount(12.34, d, "¥")])),
+      );
+      const d = c ? parseInt(c[0], 10) : NaN;
+      if (!Number.isNaN(d)) {
+        const v = d as 1 | 2;
+        await apply({ costAmount: v, balanceAmount: v });
+      }
+    }
+  }
+}
+
+async function configureStatusBar(ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
+  const allDisplayKeys = DISPLAY_GROUPS.flatMap((g) => g.keys);
+  while (!signal.aborted) {
+    const enabledCount = allDisplayKeys.filter((k) => displayConfig.items[k]).length;
+    const choice = await ctx.ui.select("状态栏配置", alignMenuRows([
+      ["显示内容", "已开 " + enabledCount + "/" + allDisplayKeys.length],
+      ["展示样式", "上下文 · 速率 · 套餐"],
+      ["数值精度", precisionSummary(displayConfig.precision)],
+      ["恢复默认"],
+    ]));
+    if (!choice || signal.aborted) return;
+
+    if (choice.startsWith("显示内容")) {
+      await configureDisplayItems(ctx, signal);
+    } else if (choice.startsWith("展示样式")) {
+      await configureDisplayStyles(ctx, signal);
+    } else if (choice.startsWith("数值精度")) {
+      await configurePrecision(ctx, signal);
+    } else if (choice === "恢复默认") {
+      const ok = await ctx.ui.confirm("恢复默认", "显示项、样式、精度全部恢复默认？");
+      if (ok && !signal.aborted) {
+        displayConfig = normalizeDisplayConfig({});
+        await saveDisplayConfig(displayConfig);
+        if (signal.aborted) return;
+        if (displayConfig.items.quota) refreshQuotaInBackground(ctx);
+        requestFooterRender?.();
+        ctx.ui.notify("已恢复默认显示配置", "info");
+      }
+    }
+  }
+}
+
+async function configureQuotaContent(
+  ctx: ExtensionContext,
+  plan: TokenPlan | null,
+  signal: AbortSignal,
+): Promise<void> {
+  const keys: readonly QuotaContentKey[] = plan?.supportedContents?.length
+    ? plan.supportedContents
+    : ["interval5h", "weekly7d"];
+  const saveContent = async (next: Record<QuotaContentKey, boolean>) => {
+    displayConfig = { ...displayConfig, quotaContent: next };
+    await saveDisplayConfig(displayConfig);
+    if (signal.aborted) return;
+    await refreshQuotaOnce(ctx);
+    if (!signal.aborted) requestFooterRender?.();
+  };
+
+  if (ctx.mode === "tui" && typeof ctx.ui?.custom === "function") {
+    const entries: ToggleEntry[] = keys.map((k) => ({ id: k, primary: QUOTA_CONTENT_NAMES[k] }));
+    const initialMarked = keys.filter((k) => displayConfig.quotaContent[k]);
+    await ctx.ui.custom<string[] | null>(
+      (tui: any, theme: any, keybindings: any, done: (value: string[] | null) => void) =>
+        new ToggleSelectorComponent(
+          tui,
+          {
+            title: `${plan?.name ?? "套餐"} 展示内容`,
+            subtitle: "勾选 = 在状态栏该段中显示",
+            countLabel: "显示",
+          },
+          entries,
+          initialMarked,
+          keybindings,
+          theme,
+          done,
+          async (ids) => {
+            if (signal.aborted) return;
+            const marked = new Set(ids);
+            const next = { ...displayConfig.quotaContent };
+            for (const k of keys) next[k] = marked.has(k);
+            await saveContent(next);
+          },
+        ),
+    );
+    return;
+  }
+
+  while (!signal.aborted) {
+    const options = [
+      ...keys.map((k) => `${displayConfig.quotaContent[k] ? "[✓]" : "[ ]"} ${QUOTA_CONTENT_NAMES[k]}`),
+      "完成",
+    ];
+    const choice = await ctx.ui.select("选择套餐展示内容", options);
+    if (!choice || choice === "完成" || signal.aborted) break;
+    const idx = options.indexOf(choice);
+    if (idx >= 0 && idx < keys.length) {
+      const k = keys[idx];
+      await saveContent({ ...displayConfig.quotaContent, [k]: !displayConfig.quotaContent[k] });
+    }
+  }
+}
+
+async function configureQuotaPlan(ctx: ExtensionContext, signal: AbortSignal): Promise<"done" | "back"> {
+  while (!signal.aborted) {
+    const provider = ctx.model?.provider;
+    const activePlan = resolveActivePlan(provider);
+    const planLabel = provider ? (activePlan?.name ?? "未启用") : "需先选择模型";
+    const ttl = tokenConfig?.ttl || 60;
+    const timeoutSec = Math.round((tokenConfig?.quotaTimeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS) / 1000);
+
+    const rows: [string, string][] = [
+      ["选择套餐", "当前：" + planLabel],
+    ];
+    if (activePlan?.queryModes?.length && provider) {
+      const curModeId = tokenConfig?.providerQueryModes?.[provider] ?? activePlan.queryModes[0].id;
+      const curModeLabel = activePlan.queryModes.find((m) => m.id === curModeId)?.label ?? curModeId;
+      rows.push(["查询方式", curModeLabel]);
+    }
+    if (activePlan) {
+      const styleKind = activePlan.styleKind ?? "window";
+      const contentKeys = activePlan.supportedContents ?? ["interval5h", "weekly7d"];
+      const openCount = contentKeys.filter((k) => displayConfig.quotaContent[k]).length;
+      if (styleKind === "window" || styleKind === "both") {
+        rows.push(["展示样式", styleLabel(QUOTA_STYLE_ITEMS, displayConfig.quotaStyle)]);
+      }
+      if ((styleKind === "balance" || styleKind === "both") && provider) {
+        const curUnit = tokenConfig?.providerBalanceUnits?.[provider] ?? defaultBalanceUnit(activePlan);
+        const unitLabel = BALANCE_UNIT_ITEMS.find((u) => u.value === curUnit)?.label ?? curUnit;
+        rows.push(["余额单位", tokenConfig?.providerBalanceUnits?.[provider] ? unitLabel : `${unitLabel}（默认）`]);
+      }
+      rows.push(["展示内容", `已开 ${openCount}/${contentKeys.length}`]);
+      rows.push(["显示位置", styleLabel(QUOTA_POSITION_ITEMS, displayConfig.quotaPosition)]);
+    }
+    rows.push(["查询间隔", ttl + "s"], ["查询超时", timeoutSec + "s"]);
+
+    const choice = await ctx.ui.select("套餐配额配置", alignMenuRows(rows));
+    if (!choice || signal.aborted) return "back";
+
+    if (choice.startsWith("选择套餐")) {
+      if (!provider) {
+        ctx.ui.notify("无法获取当前供应商，请先切换对话", "warning");
+        continue;
+      }
+      const picked = await pickQuotaPlan(ctx, provider);
+      if (signal.aborted) return "done";
+      if (!picked) continue;
+      const plan = picked === "关闭" ? null : (BUILTIN_PLANS.find((p) => p.name === picked) ?? null);
+      if (picked !== "关闭" && !plan) continue;
+      await applyQuotaPlan(ctx, provider, plan, signal);
+      if (!plan) return "done";
+      continue;
+    }
+
+    if (choice.startsWith("查询方式") && activePlan?.queryModes?.length && provider) {
+      const modes = activePlan.queryModes;
+      const curId = tokenConfig?.providerQueryModes?.[provider] ?? modes[0].id;
+      const options = modes.map((m) => `${m.id === curId ? "● " : "○ "}${m.label}`);
+      const picked = await ctx.ui.select(`${activePlan.name} 查询方式`, options);
+      const idx = picked ? options.indexOf(picked) : -1;
+      const nextMode = idx >= 0 ? modes[idx] : undefined;
+      if (nextMode && nextMode.id !== curId && !signal.aborted) {
+        tokenConfig = {
+          ...DEFAULT_TOKEN_CONFIG,
+          ...tokenConfig,
+          providerQueryModes: { ...tokenConfig?.providerQueryModes, [provider]: nextMode.id },
+        };
+        await saveTokenConfig(tokenConfig);
+        if (signal.aborted) return "done";
+        await refreshQuotaOnce(ctx, true);
+        if (!signal.aborted) {
+          requestFooterRender?.();
+          const st = quotaState as { error?: unknown } | null;
+          ctx.ui.notify(
+            st?.error
+              ? `查询方式已设为「${nextMode.label}」，但查询失败：${formatQuotaError(quotaState)}`
+              : `查询方式已设为「${nextMode.label}」`,
+            "info",
+          );
+        }
+      }
+      continue;
+    }
+
+    if (choice.startsWith("余额单位") && activePlan && provider) {
+      const curUnit = tokenConfig?.providerBalanceUnits?.[provider] ?? defaultBalanceUnit(activePlan);
+      const items = BALANCE_UNIT_ITEMS.map((u) => ({
+        value: u.value,
+        label: u.label,
+        preview: u.preview(displayConfig.precision.balanceAmount),
+      }));
+      await pickStyleOption(ctx, `${activePlan.name} 余额单位`, items, curUnit, async (v) => {
+        if (signal.aborted) return;
+        tokenConfig = {
+          ...DEFAULT_TOKEN_CONFIG,
+          ...tokenConfig,
+          providerBalanceUnits: { ...tokenConfig?.providerBalanceUnits, [provider]: v },
+        };
+        await saveTokenConfig(tokenConfig);
+        if (signal.aborted) return;
+        await refreshQuotaOnce(ctx);
+        if (!signal.aborted) requestFooterRender?.();
+      });
+      continue;
+    }
+
+    if (choice.startsWith("展示样式")) {
+      await pickStyleOption(ctx, "套餐展示样式", QUOTA_STYLE_ITEMS, displayConfig.quotaStyle, async (v) => {
+        if (signal.aborted) return;
+        displayConfig = { ...displayConfig, quotaStyle: v };
+        await saveDisplayConfig(displayConfig);
+        if (signal.aborted) return;
+        await refreshQuotaOnce(ctx);
+        if (!signal.aborted) requestFooterRender?.();
+      });
+      continue;
+    }
+
+    if (choice.startsWith("展示内容")) {
+      await configureQuotaContent(ctx, activePlan, signal);
+      continue;
+    }
+
+    if (choice.startsWith("显示位置")) {
+      await pickStyleOption(ctx, "套餐显示位置", QUOTA_POSITION_ITEMS, displayConfig.quotaPosition, async (v) => {
+        if (signal.aborted) return;
+        displayConfig = { ...displayConfig, quotaPosition: v };
+        await saveDisplayConfig(displayConfig);
+        if (!signal.aborted) requestFooterRender?.();
+      });
+      continue;
+    }
+
+    if (choice.startsWith("查询间隔")) {
+      const input = await ctx.ui.input("输入刷新间隔（秒）", String(ttl));
+      if (signal.aborted || !input) continue;
+      const sec = parseInt(input, 10);
+      if (Number.isNaN(sec) || sec < 10) {
+        ctx.ui.notify("查询间隔必须 >= 10 秒", "warning");
+      } else {
+        tokenConfig = { ...DEFAULT_TOKEN_CONFIG, ...tokenConfig, ttl: sec };
+        await saveTokenConfig(tokenConfig);
+        if (signal.aborted) return "done";
+        restartQuotaTimer?.();
+        ctx.ui.notify("查询间隔已设为 " + sec + " 秒", "info");
+      }
+      continue;
+    }
+
+    if (choice.startsWith("查询超时")) {
+      const input = await ctx.ui.input("输入配额查询超时（秒）", String(timeoutSec));
+      if (signal.aborted || !input) continue;
+      const sec = parseInt(input, 10);
+      if (Number.isNaN(sec) || sec < 1 || sec > 120) {
+        ctx.ui.notify("查询超时必须在 1-120 秒之间", "warning");
+      } else {
+        tokenConfig = {
+          ...DEFAULT_TOKEN_CONFIG,
+          ...tokenConfig,
+          quotaTimeoutMs: sec * 1000,
+        };
+        await saveTokenConfig(tokenConfig);
+        if (signal.aborted) return "done";
+        ctx.ui.notify("查询超时已设为 " + sec + " 秒", "info");
+        await refreshQuotaOnce(ctx, true);
+        if (!signal.aborted) requestFooterRender?.();
+      }
+    }
+  }
+  return "back";
+}
 async function pickQuotaPlan(ctx: ExtensionContext, provider: string): Promise<string | null> {
   const options = ["关闭", ...BUILTIN_PLANS.filter((p) => supportsPlanProvider(p, provider)).map((p) => p.name)];
   if (ctx.mode === "tui" && typeof ctx.ui?.custom === "function") {
@@ -1341,7 +1427,7 @@ async function applyQuotaPlan(ctx: ExtensionContext, provider: string, plan: Tok
   if (signal.aborted) return;
   lastQuotaProvider = provider;
   quotaState = null;
-  if (plan) await forceRefreshQuota(ctx);
+  if (plan) await refreshQuotaOnce(ctx, true);
   if (signal.aborted) return;
   requestFooterRender?.();
   if (!plan) {
@@ -1361,10 +1447,12 @@ async function applyQuotaPlan(ctx: ExtensionContext, provider: string, plan: Tok
 
 const TOKEN_CONFIG_DIR = join(homedir(), ".pi/agent/extensions/token-stats");
 const TOKEN_CONFIG_FILE = join(TOKEN_CONFIG_DIR, "config.json");
-const QUOTA_CACHE_FILE = join(LOGS_DIR, "quota-cache.json");
+
 
 const DEFAULT_TOKEN_CONFIG: TokenConfig = {
   providerPlans: {},
+  providerQueryModes: {},
+  providerBalanceUnits: {},
   ttl: 60,
   quotaTimeoutMs: DEFAULT_QUOTA_TIMEOUT_MS,
 };
@@ -1387,10 +1475,12 @@ const DEFAULT_DISPLAY_CONFIG: DisplayConfig = {
   },
   contextStyle: "used-window",
   speedStyle: "t/s",
-  quotaStyle: "nearest-clock-7d",
+  quotaStyle: "largest-unit",
+  quotaPosition: "top",
+  quotaContent: { ...DEFAULT_QUOTA_CONTENT },
   precision: {
     contextPercent: 1,
-    cacheHitPercent: 1,
+    cacheHitPercent: 0,
     quotaPercent: 0,
     token: "auto",
     speed: 1,
@@ -1402,6 +1492,7 @@ const DEFAULT_DISPLAY_CONFIG: DisplayConfig = {
 let displayConfig: DisplayConfig = {
   ...DEFAULT_DISPLAY_CONFIG,
   items: { ...DEFAULT_DISPLAY_CONFIG.items },
+  quotaContent: { ...DEFAULT_QUOTA_CONTENT },
   precision: { ...DEFAULT_DISPLAY_CONFIG.precision },
 };
 // ── 勾选组件（样式与交互对齐内置 /scoped-models 选择器）─────────────
@@ -1594,6 +1685,10 @@ class ToggleSelectorComponent extends Container {
         this.addGroupHeader(g, true);
       }
     }
+    const hasBadge = this.filteredItems.some((i) => !!i.entry.badge);
+    const maxPrimary = hasBadge
+      ? Math.max(0, ...this.allIds.map((id) => visibleWidth(this.entriesById.get(id)?.primary ?? "")))
+      : 0;
     for (let i = startIndex; i < endIndex; i++) {
       const item = this.filteredItems[i];
       if (item.entry.group && item.entry.group !== lastGroup) {
@@ -1608,7 +1703,8 @@ class ToggleSelectorComponent extends Container {
         ? item.entry.primary
         : this.theme.fg("dim", item.entry.primary);
       const primary = isSelected ? this.theme.fg("accent", item.entry.primary) : base;
-      const badge = item.entry.badge ? this.theme.fg("muted", ` ${item.entry.badge}`) : "";
+      const pad = hasBadge ? " ".repeat(Math.max(2, maxPrimary - visibleWidth(item.entry.primary) + 2)) : "";
+      const badge = item.entry.badge ? this.theme.fg("muted", `${pad}${item.entry.badge}`) : "";
       const status = this.options.mode === "single" ? "" : item.marked ? this.theme.fg("success", " ✓") : this.theme.fg("dim", " ✗");
       this.listContainer.addChild(new Text(`${prefix}${primary}${badge}${status}`, 0, 0));
     }
@@ -1747,11 +1843,27 @@ function normalizeDisplayConfig(saved: any): DisplayConfig {
   // 旧配置的 percent 只作用于上下文（套餐当时还是写死取整），amount 对应会话花费
   const oldPercent = digits(p.percent, [0, 1, 2] as const, 1);
   const oldAmount = digits(p.amount, [1, 2] as const, 2);
+  const quotaContent = { ...DEFAULT_QUOTA_CONTENT };
+  const savedQC = (saved && typeof saved === "object" && saved.quotaContent) || {};
+  for (const key of Object.keys(quotaContent) as QuotaContentKey[]) {
+    if (typeof savedQC[key] === "boolean") quotaContent[key] = savedQC[key];
+  }
+  // 迁移临时试验过的 bottom-clock* 样式回标准样式（默认第一排）
+  const rawQuotaStyle = saved?.quotaStyle;
+  let quotaStyle: QuotaStyle = isQuotaStyle(rawQuotaStyle) ? rawQuotaStyle : DEFAULT_DISPLAY_CONFIG.quotaStyle;
+  const quotaPosition: QuotaPosition = saved?.quotaPosition === "bottom" ? "bottom" : "top";
+  if (rawQuotaStyle === "bottom-clock") {
+    quotaStyle = "with-clock-7d";
+  } else if (rawQuotaStyle === "bottom-clock-largest") {
+    quotaStyle = "largest-unit";
+  }
   return {
     items,
     contextStyle: isContextStyle(saved?.contextStyle) ? saved.contextStyle : DEFAULT_DISPLAY_CONFIG.contextStyle,
     speedStyle: isSpeedStyle(saved?.speedStyle) ? saved.speedStyle : DEFAULT_DISPLAY_CONFIG.speedStyle,
-    quotaStyle: isQuotaStyle(saved?.quotaStyle) ? saved.quotaStyle : DEFAULT_DISPLAY_CONFIG.quotaStyle,
+    quotaStyle,
+    quotaPosition,
+    quotaContent,
     precision: {
       contextPercent: digits(p.contextPercent, [0, 1, 2] as const, oldPercent),
       cacheHitPercent: digits(p.cacheHitPercent, [0, 1, 2] as const, 0),
@@ -1774,6 +1886,7 @@ async function loadDisplayConfig(): Promise<DisplayConfig> {
   return {
     ...DEFAULT_DISPLAY_CONFIG,
     items: { ...DEFAULT_DISPLAY_CONFIG.items },
+    quotaContent: { ...DEFAULT_QUOTA_CONTENT },
     precision: { ...DEFAULT_DISPLAY_CONFIG.precision },
   };
 }
@@ -1793,27 +1906,11 @@ async function saveDisplayConfig(cfg: DisplayConfig) {
   await writeFile(DISPLAY_CONFIG_FILE, JSON.stringify(cfg, null, 2), "utf-8");
 }
 
-// ── 缓存操作 ────────────────────────────────────────────
-
-async function readQuotaCache(): Promise<QuotaCache> {
-  try {
-    if (existsSync(QUOTA_CACHE_FILE)) {
-      const raw = await readFile(QUOTA_CACHE_FILE, "utf-8");
-      return JSON.parse(raw);
-    }
-  } catch {}
-  return {};
-}
-
-async function writeQuotaCache(cache: QuotaCache) {
-  await ensureDir(LOGS_DIR);
-  await writeFile(QUOTA_CACHE_FILE, JSON.stringify(cache, null, 2), "utf-8");
-}
 
 // ── 匹配逻辑 ───────────────────────────────────────────
 
 function supportsPlanProvider(plan: TokenPlan, provider: string): boolean {
-  return !plan.requiresOAuth || plan.matchProviders.includes(provider);
+  return plan.matchProviders.includes("*") || plan.matchProviders.includes(provider);
 }
 
 function resolveActivePlan(provider?: string): TokenPlan | null {
@@ -1824,90 +1921,16 @@ function resolveActivePlan(provider?: string): TokenPlan | null {
   return BUILTIN_PLANS.find((p) => p.id === planId && supportsPlanProvider(p, provider)) ?? null;
 }
 
-function readAuthEntry(providerId: string): any | null {
-  try {
-    const authPath = join(homedir(), ".pi/agent/auth.json");
-    if (!existsSync(authPath)) return null;
-    const auth = JSON.parse(readFileSync(authPath, "utf-8"));
-    return auth[providerId] ?? null;
-  } catch {}
-  return null;
-}
-
-// ── OAuth token 自刷新 ───────────────────────────────
-// pi 对 OAuth 凭证惰性刷新（真正发起模型调用时才刷），启动时扩展若直接用旧
-// access 查配额会必败 401。此处用 refresh_token 自行刷新，与 pi 内置
-// kimi-coding 实现同端点同参数（见 pi 包 bundle/chunks/kimi-coding.js）。
-const KIMI_OAUTH_CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098";
-const refreshedOAuthAccess = new Map<string, { access: string; expires: number }>();
-
-function persistAuthEntry(providerId: string, entry: any): void {
-  // best-effort 回写 auth.json：refresh_token 可能轮换，不回写会导致 pi 里存的旧
-  // refresh_token 失效；pi 的 AuthStorage.modify 加锁重读文件再合并，不会覆盖丢数据。
-  try {
-    const authPath = join(homedir(), ".pi/agent/auth.json");
-    if (!existsSync(authPath)) return;
-    const data = JSON.parse(readFileSync(authPath, "utf-8"));
-    if (JSON.stringify(data[providerId]) === JSON.stringify(entry)) return;
-    data[providerId] = entry;
-    // ponytail: 无锁读改写，极端并发下可能丢 pi 同刻的其它字段写入；tmp+rename 保证不损坏文件
-    const tmp = authPath + ".token-stats.tmp";
-    writeFileSync(tmp, JSON.stringify(data, null, 2), "utf-8");
-    renameSync(tmp, authPath);
-  } catch {}
-}
-
-async function ensureFreshOAuth(providerId: string, entry: any): Promise<string | null> {
-  const mem = refreshedOAuthAccess.get(providerId);
-  if (mem && mem.expires > Date.now() + 60_000) return mem.access;
-  if (!(providerId === "kimi" || providerId.startsWith("kimi"))) return null;
-  if (typeof entry?.refresh !== "string") return null;
-  try {
-    const host = (process.env.KIMI_CODE_OAUTH_HOST || process.env.KIMI_OAUTH_HOST || "https://auth.kimi.com").replace(/\/+$/, "");
-    const r = await fetch(host + "/api/oauth/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-      body: new URLSearchParams({
-        client_id: KIMI_OAUTH_CLIENT_ID,
-        grant_type: "refresh_token",
-        refresh_token: entry.refresh,
-      }).toString(),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!r.ok) return null;
-    const j: any = await r.json().catch(() => null);
-    if (typeof j?.access_token !== "string" || typeof j?.refresh_token !== "string" || typeof j?.expires_in !== "number") return null;
-    const tok = { access: j.access_token as string, expires: Date.now() + j.expires_in * 1000 };
-    refreshedOAuthAccess.set(providerId, tok);
-    persistAuthEntry(providerId, { ...entry, access: j.access_token, refresh: j.refresh_token, expires: tok.expires });
-    return tok.access;
-  } catch {}
-  return null;
-}
-
-function resolveApiKey(plan: TokenPlan, provider?: string): string | null {
-  // 0. 登录态套餐：凭据是控制台网页登录 Cookie，单独存放；
-  //    auth.json 里同名的 api key 是推理域用的，拿来查套餐必 401。
-  if (plan.needsLogin) return plan.readCredential?.() ?? null;
-  // 1. 环境变量优先
-  if (plan.apiKeyEnv && process.env[plan.apiKeyEnv]) {
+/** 凭据只来自已匹配的服务商，OAuth 读取和续期交给 Pi，不直接改写 auth.json。 */
+async function resolveApiKey(plan: TokenPlan, provider: string, ctx: ExtensionContext): Promise<string | null> {
+  if (!supportsPlanProvider(plan, provider)) return null;
+  if (plan.requiresOAuth) {
+    const model = ctx.model;
+    if (!model || model.provider !== provider || !ctx.modelRegistry.isUsingOAuth(model)) return null;
+  } else if (plan.apiKeyEnv && process.env[plan.apiKeyEnv]) {
     return process.env[plan.apiKeyEnv]!;
   }
-  // 2a. 优先取「当前 provider」自己的 key：
-  //     避免 provider 映射到套餐后盗用套餐原生 provider 的 key（如
-  //     opencode-go 映射 deepseek 套餐时误用 deepseek 官方 key 查余额）。
-  if (provider) {
-    const entry = readAuthEntry(provider);
-    if (entry?.key) return entry.key;
-    // ponytail: OAuth 登录的 provider（如 kimi-coding）只有 access 字段，复用其 token 查配额；扩展更新后需重打此补丁
-    if (entry?.access) return entry.access;
-  }
-  // 2b. 回退：套餐原生 provider 的 key
-  for (const providerId of plan.matchProviders) {
-    const entry = readAuthEntry(providerId);
-    if (entry?.key) return entry.key;
-  }
-  return null;
+  return (await ctx.modelRegistry.getApiKeyForProvider(provider)) ?? null;
 }
 
 /**
@@ -1936,13 +1959,13 @@ function buildErrorState(
 ): QuotaDisplayState {
   let display = "无数据";
   if (error.kind === "key_missing") {
-    display = `❌ ${error.envVar} 未设置`;
+    display = `× ${error.envVar} 未设置`;
   } else if (error.kind === "oauth_missing") {
-    display = "❌ 请用 /login 登录";
+    display = "× 请用 /login 登录";
   } else if (error.kind === "api_error") {
-    display = `❌ ${truncateText(error.message, 24)}`;
+    display = `× ${truncateText(error.message, 24)}`;
   } else if (error.kind === "network_error") {
-    display = planId === "openai-codex" ? "❌ 网络/超时，请配置 Pi 代理" : "❌ 网络/超时";
+    display = planId === "openai-codex" ? "× 网络/超时，请配置 Pi 代理" : "× 网络/超时";
   } else if (error.kind === "no_data") {
     display = "无数据";
   } else if (error.kind === "no_plan") {
@@ -1997,12 +2020,6 @@ async function refreshQuota(ctx: ExtensionContext, force: boolean, signal: Abort
   // 1. 先检测 provider 变化（可能清空 quotaState）
   detectAndHandleProviderChange(ctx);
 
-  // 注意：这里**不能**按 force 清登录退避。force 同时来自 session_start、
-  // provider 变化、定时器检测等自动路径（config.ttl 可低至 30s），
-  // 一旦被自动 force 反复重置，10 分钟退避形同虚设 —— 表现为每轮刷新都弹一次
-  // Chrome 窗口，用户刚要登录就被下一轮 kill 掉。
-  // 退避只由用户显式操作（启用/切换套餐 → forceRefreshQuota）清除。
-
   const model = ctx.model;
   const curProvider = model?.provider;
   if (!curProvider) return; // provider 缺失：不显示
@@ -2016,76 +2033,48 @@ async function refreshQuota(ctx: ExtensionContext, force: boolean, signal: Abort
     return;
   }
 
-  // 2.5 旧套餐仍走原有凭据流程；OAuth 专用套餐由 Pi 读取并续期。
-  const authEntry = plan.requiresOAuth ? null : readAuthEntry(curProvider);
-  let freshAccess: string | null = null;
-  let oauthExpired = false;
-  if (authEntry?.type === "oauth"
-    && typeof authEntry.expires === "number"
-    && Date.now() >= authEntry.expires - 60_000) {
-    freshAccess = await ensureFreshOAuth(curProvider, authEntry);
-    if (signal.aborted) return;
-    const mem = freshAccess ? refreshedOAuthAccess.get(curProvider) : null;
-    oauthExpired = !mem || Date.now() >= mem.expires - 60_000;
-  }
-
-  // 3. 解析 key
-  const key = plan.requiresOAuth
-    ? (model && ctx.modelRegistry.isUsingOAuth(model)
-      ? await ctx.modelRegistry.getApiKeyForProvider(curProvider)
-      : null)
-    : freshAccess ?? resolveApiKey(plan, curProvider);
-  if (signal.aborted) return;
-  if (!key && !plan.needsLogin) {
+  const key = await resolveApiKey(plan, curProvider, ctx).catch(() => null);
+  const outdated = () => signal.aborted || ctx.model?.provider !== curProvider
+    || resolveActivePlan(curProvider)?.id !== plan.id;
+  if (outdated()) return;
+  if (!key) {
     quotaState = buildErrorState(curProvider, plan.id, plan.requiresOAuth
       ? { kind: "oauth_missing", provider: curProvider }
       : { kind: "key_missing", envVar: plan.apiKeyEnv || "API_KEY", provider: curProvider });
     return;
   }
-  // 登录态套餐即使没有凭据也要往下走：它的 fetchQuota 会自行静默续期
 
-  // 4. 读缓存（force 时跳过）
-  const cache = await readQuotaCache();
-  if (signal.aborted) return;
-  const cached = cache[plan.id];
-  if (oauthExpired) {
-    if (cached) {
-      const fmt = plan.format(cached.data, planFormatCtx());
-      quotaState = {
-        planId: plan.id,
-        provider: curProvider,
-        display: fmt.display,
-        modelPrefix: fmt.modelPrefix,
-        color: fmt.color,
-        fetchedAt: cached.fetchedAt,
-      };
-    } else {
-      quotaState = null;
-    }
-    return;
-  }
+  const makeQuotaState = (
+    fmt: { modelPrefix: string; display: string; color: "ok" | "warn" | "err" | "muted" },
+    fetchedAt: number,
+  ): QuotaDisplayState => ({
+    planId: plan.id,
+    provider: curProvider,
+    display: fmt.display,
+    modelPrefix: fmt.modelPrefix,
+    color: fmt.color,
+    fetchedAt,
+  });
+
+  const queryMode = tokenConfig?.providerQueryModes?.[curProvider];
+  const cacheKey = JSON.stringify([curProvider, plan.id, model.baseUrl ?? "", queryMode ?? ""]);
+  const cached = quotaCache.get(cacheKey);
   const ttlMs = (tokenConfig?.ttl || 60) * 1000;
-  if (!force && cached && (Date.now() - cached.fetchedAt) < cached.ttl) {
-    const fmt = plan.format(cached.data, planFormatCtx());
-    quotaState = {
-      planId: plan.id,
-      provider: curProvider,
-      display: fmt.display,
-      modelPrefix: fmt.modelPrefix,
-      color: fmt.color,
-      fetchedAt: cached.fetchedAt,
-    };
+  if (!force && cached && Date.now() - cached.fetchedAt < ttlMs) {
+    quotaState = makeQuotaState(plan.format(cached.data, planFormatCtx(curProvider)), cached.fetchedAt);
     return;
   }
 
   // 5. 调接口
   try {
-    const data = await plan.fetchQuota(plan, key ?? "", { timeoutMs: tokenConfig?.quotaTimeoutMs });
-    if (signal.aborted) return;
-    cache[plan.id] = { fetchedAt: Date.now(), ttl: ttlMs, data };
-    await writeQuotaCache(cache);
-    if (signal.aborted) return;
-    const fmt = plan.format(data, planFormatCtx());
+    const data = await plan.fetchQuota(plan, key ?? "", {
+      timeoutMs: tokenConfig?.quotaTimeoutMs,
+      baseUrl: model.baseUrl,
+      queryMode,
+    });
+    if (outdated()) return;
+    const fmt = plan.format(data, planFormatCtx(curProvider));
+    quotaCache.set(cacheKey, { fetchedAt: Date.now(), data });
     // format 可能返回 "无数据" 颜色为 err
     if (fmt.color === "err" && fmt.display === "无数据") {
       quotaState = buildErrorState(curProvider, plan.id, { kind: "no_data" });
@@ -2093,22 +2082,9 @@ async function refreshQuota(ctx: ExtensionContext, force: boolean, signal: Abort
       quotaState.modelPrefix = fmt.modelPrefix;
       return;
     }
-    quotaState = {
-      planId: plan.id,
-      provider: curProvider,
-      display: fmt.display,
-      modelPrefix: fmt.modelPrefix,
-      color: fmt.color,
-      fetchedAt: Date.now(),
-    };
+    quotaState = makeQuotaState(fmt, Date.now());
   } catch (e: any) {
-    if (signal.aborted) return;
-    // 套餐自带静默失败（如 mimo 登录态不可用）：隐藏该段，不打扰
-    if (e?.silent) {
-      quotaState = null;
-      mimoLog("silent-fail", e.message);
-      return;
-    }
+    if (outdated()) return;
     // 区分网络错误与 API 业务错误
     const msg = e?.message || String(e);
     const isNetwork = /timeout|abort|fetch failed|network|econnreset|enotfound/i.test(msg);
@@ -2119,53 +2095,46 @@ async function refreshQuota(ctx: ExtensionContext, force: boolean, signal: Abort
   }
 }
 
-async function forceRefreshQuota(ctx: ExtensionContext) {
-  // 用户显式操作（启用/切换套餐）：清掉上次失败的登录退避，
-  // 否则刚点完「启用」就被上一次失败的 10 分钟卡住，看起来像没反应。
-  // 自动路径（session_start / provider 变化 / 定时器）一律不清。
-  resetMimoLoginBackoff();
-  await refreshQuotaOnce(ctx, true);
+function refreshQuotaInBackground(ctx: ExtensionContext, force = false): void {
+  const signal = sessionLifetime?.signal;
+  if (!signal || signal.aborted) return;
+  void refreshQuotaOnce(ctx, force)
+    .then(() => { if (!signal.aborted) requestFooterRender?.(); })
+    .catch(() => { /* 后台刷新失败不阻塞启动和对话 */ });
 }
 
 /**
- * 单飞：session_start / provider 变化检测 / 定时器 / 手动刷新
- * 都可能同时打到 refreshQuota，并发会同时启多个 Chrome 并互相抢 profile。
+ * 按 provider 单飞：防止同一供应商并发刷新，
+ * 同时避免慢请求阻塞切换到其他供应商的配额刷新。
  */
-let quotaRefreshInFlight: Promise<void> | null = null;
-/** 在途刷新期间收到的 force 请求：不能被降级成复用，结束后补跑一次 */
-let quotaRefreshPendingForce = false;
+const quotaRefreshInFlight = new Map<string, Promise<void>>();
+/** 在途刷新期间收到的 force 请求：结束后补跑一次 */
+const quotaRefreshPendingForce = new Set<string>();
 function refreshQuotaOnce(ctx: ExtensionContext, force = false): Promise<void> {
   const signal = sessionLifetime?.signal;
   if (!signal || signal.aborted) return Promise.resolve();
-  if (quotaRefreshInFlight) {
-    if (force) quotaRefreshPendingForce = true;
-    mimoLog("refresh-dedup", `force=${force} 复用进行中的刷新${force ? "（已标记补跑 force）" : ""}`);
-    return quotaRefreshInFlight;
+  const provider = ctx.model?.provider ?? "";
+  const existing = quotaRefreshInFlight.get(provider);
+  if (existing) {
+    if (force) quotaRefreshPendingForce.add(provider);
+    return existing;
   }
   const p = (async () => {
     let nextForce = force;
     while (!signal.aborted) {
-      quotaRefreshPendingForce = false;
+      quotaRefreshPendingForce.delete(provider);
       await refreshQuota(ctx, nextForce, signal);
-      if (signal.aborted || !quotaRefreshPendingForce) break;
+      if (signal.aborted || !quotaRefreshPendingForce.has(provider) || (ctx.model?.provider ?? "") !== provider) break;
       nextForce = true;
-      mimoLog("refresh-deferred-force", "在途刷新结束，补跑一次 force");
     }
   })().finally(() => {
-    if (quotaRefreshInFlight === p) quotaRefreshInFlight = null;
+    if (quotaRefreshInFlight.get(provider) === p) quotaRefreshInFlight.delete(provider);
   });
-  quotaRefreshInFlight = p;
+  quotaRefreshInFlight.set(provider, p);
   return p;
 }
 
-/** 清空所有套餐缓存（session_start 调，避免 P7） */
-async function invalidateAllQuotaCache() {
-  try {
-    if (existsSync(QUOTA_CACHE_FILE)) {
-      await writeFile(QUOTA_CACHE_FILE, "{}", "utf-8");
-    }
-  } catch { /* ignore */ }
-}
+
 
 // ── /stats 命令 ──────────────────────────────────────────
 
@@ -2407,9 +2376,9 @@ async function purgeData(ctx: ExtensionContext, pi: ExtensionAPI, signal: AbortS
 
   // 1. 选择范围
   const mode = await ctx.ui.select("清除历史统计", [
-    `最近 7 天（${getDateStr(Date.now() - 6 * 86400000)} ~ ${today}）`,
-    `最近 30 天（${getDateStr(Date.now() - 29 * 86400000)} ~ ${today}）`,
-    `最近 90 天（${getDateStr(Date.now() - 89 * 86400000)} ~ ${today}）`,
+    `最近 7 天（${daysAgo(6)} ~ ${today}）`,
+    `最近 30 天（${daysAgo(29)} ~ ${today}）`,
+    `最近 90 天（${daysAgo(89)} ~ ${today}）`,
     `指定日期区间`,
     `全部历史数据（${earliest} ~ ${today}，共 ${dates.length} 天）`,
   ]);
@@ -2417,9 +2386,9 @@ async function purgeData(ctx: ExtensionContext, pi: ExtensionAPI, signal: AbortS
 
   let from = earliest;
   let to = today;
-  if (mode.startsWith("最近 7 天")) from = getDateStr(Date.now() - 6 * 86400000);
-  else if (mode.startsWith("最近 30 天")) from = getDateStr(Date.now() - 29 * 86400000);
-  else if (mode.startsWith("最近 90 天")) from = getDateStr(Date.now() - 89 * 86400000);
+  if (mode.startsWith("最近 7 天")) from = daysAgo(6);
+  else if (mode.startsWith("最近 30 天")) from = daysAgo(29);
+  else if (mode.startsWith("最近 90 天")) from = daysAgo(89);
   else if (mode.startsWith("指定")) {
     const picked = await pickDateRange(ctx, earliest, today, signal);
     if (!picked || signal.aborted) return;
@@ -2456,11 +2425,11 @@ async function purgeData(ctx: ExtensionContext, pi: ExtensionAPI, signal: AbortS
   if (signal.aborted) return;
 
   const lines = [
-    theme.fg(result.failures.length ? "warning" : "accent", theme.bold("清除完成")),
+    theme.fg(result.failures.length ? "warning" : "accent", theme.bold(result.failures.length ? "清除未全部完成" : "清除完成")),
     "",
     `  删除文件  ${result.removedFiles} 个`,
     `  删除天数  ${result.removedDays} 天`,
-    `  释放空间  ${formatBytes(result.bytes)}`,
+    `  日志减少  ${formatBytes(result.bytes)}`,
   ];
   if (result.failures.length) {
     lines.push("", theme.fg("error", `  ${result.failures.length} 项失败：`));
@@ -2469,7 +2438,7 @@ async function purgeData(ctx: ExtensionContext, pi: ExtensionAPI, signal: AbortS
       lines.push(theme.fg("dim", `    …另有 ${result.failures.length - 5} 项`));
     }
   }
-  lines.push("", theme.fg("dim", "  下次查询会按剩余数据重新统计"));
+  lines.push("", theme.fg("dim", "  已打开的网页请刷新后查看"));
 
   pi.sendMessage({ customType: "token-stats", content: lines.join("\n"), display: true });
 }
@@ -2544,23 +2513,15 @@ async function showHtmlReport(ctx: ExtensionContext, pi: ExtensionAPI, signal: A
 }
 
 async function showDay(date: string, ctx: ExtensionContext, pi: ExtensionAPI) {
-  let records: DailyRecord[] = [];
-  try {
-    records = (await readFile(DAILY_FILE, "utf-8")).trim().split("\n")
-      .filter(Boolean)
-      .map((l) => JSON.parse(l));
-  } catch {
-    // nothing
-  }
-  const daily = records.find((r) => r.date === date) || null;
+  const raw = await loadRawRecords(date, date);
+  const daily = dailyRecords(raw)[0];
 
   if (!daily) {
     ctx.ui.notify(`${date} 暂无统计数据`, "info");
     return;
   }
 
-  // 模型明细从逐轮明细现算，不依赖聚合文件里的累积字段
-  const models = groupByModel(await loadRawRecords(date, date));
+  const models = groupByModel(raw);
 
   await showStats(
     renderDaySummary(daily, models).split("\n"),
@@ -2571,24 +2532,6 @@ async function showDay(date: string, ctx: ExtensionContext, pi: ExtensionAPI) {
 }
 
 async function showHourly(date: string, ctx: ExtensionContext, pi: ExtensionAPI) {
-  const file = join(HOURLY_DIR, `${date}.jsonl`);
-  let records: HourlyRecord[] = [];
-  try {
-    records = (await readFile(file, "utf-8")).trim().split("\n")
-      .filter(Boolean)
-      .map((l) => JSON.parse(l));
-  } catch {
-    // nothing
-  }
-
-  if (records.length === 0) {
-    ctx.ui.notify(`${date} 暂无按小时统计`, "info");
-    return;
-  }
-
-  records.sort((a, b) => a.hour - b.hour);
-
-  // 按小时拆模型明细：逐轮记录自带 ts，先按小时分组再归类
   const rawByHour = new Map<number, RawRecord[]>();
   for (const record of await loadRawRecords(date, date)) {
     const hour = new Date(record.ts).getHours();
@@ -2596,6 +2539,16 @@ async function showHourly(date: string, ctx: ExtensionContext, pi: ExtensionAPI)
     if (list) list.push(record);
     else rawByHour.set(hour, [record]);
   }
+  const records: HourlyRecord[] = [];
+  for (const [hour, list] of rawByHour) {
+    const record = dailyRecords(list)[0];
+    if (record) records.push({ ...record, hour });
+  }
+  if (!records.length) {
+    ctx.ui.notify(`${date} 暂无按小时统计`, "info");
+    return;
+  }
+  records.sort((a, b) => a.hour - b.hour);
 
   const lines = [
     PERIOD_HEADER,
@@ -2603,7 +2556,7 @@ async function showHourly(date: string, ctx: ExtensionContext, pi: ExtensionAPI)
     ...renderPeriodRows(
       records.map((r) => ({
         label: String(r.hour).padStart(2, "0"),
-        record: r as unknown as DailyRecord,
+        record: r,
         models: groupByModel(rawByHour.get(r.hour) ?? []),
       })),
       true,
@@ -2614,30 +2567,16 @@ async function showHourly(date: string, ctx: ExtensionContext, pi: ExtensionAPI)
 }
 
 async function showWeek(ctx: ExtensionContext, pi: ExtensionAPI) {
-  let records: DailyRecord[] = [];
-  try {
-    records = (await readFile(DAILY_FILE, "utf-8")).trim().split("\n")
-      .filter(Boolean)
-      .map((l) => JSON.parse(l));
-  } catch {
-    // nothing
-  }
-
-  // 最近 7 天
   const today = getDateStr();
-  const sevenDaysAgo = getDateStr(
-    Date.now() - 7 * 24 * 60 * 60 * 1000,
-  );
-  const weekRecords = records
-    .filter((r) => r.date >= sevenDaysAgo && r.date <= today)
-    .sort((a, b) => a.date.localeCompare(b.date));
+  const raw = await loadRawRecords(daysAgo(6), today);
+  const weekRecords = dailyRecords(raw);
 
   if (weekRecords.length === 0) {
     ctx.ui.notify("本周暂无统计数据", "info");
     return;
   }
 
-  const modelsByDate = groupByDate(await loadRawRecords(sevenDaysAgo, today));
+  const modelsByDate = groupByDate(raw);
 
   const lines = [
     PERIOD_HEADER,
@@ -2658,14 +2597,8 @@ function getMonthStr(date: Date = new Date()): string {
 }
 
 async function showYear(year: string, ctx: ExtensionContext, pi: ExtensionAPI) {
-  let records: DailyRecord[] = [];
-  try {
-    records = (await readFile(DAILY_FILE, "utf-8")).trim().split("\n")
-      .filter(Boolean)
-      .map((l) => JSON.parse(l));
-  } catch {
-    // nothing
-  }
+  const raw = await loadRawRecords(`${year}-01-01`, `${year}-12-31`);
+  const records = dailyRecords(raw);
 
   const monthlyMap = new Map<string, DailyRecord>();
   for (const record of records) {
@@ -2680,16 +2613,7 @@ async function showYear(year: string, ctx: ExtensionContext, pi: ExtensionAPI) {
       current.sumOutput += record.sumOutput;
       current.sumTokensPerSec += record.sumTokensPerSec;
     } else {
-      monthlyMap.set(month, {
-        date: month,
-        count: record.count,
-        sumInput: record.sumInput,
-        sumOutput: record.sumOutput,
-        sumCacheRead: record.sumCacheRead,
-        sumCacheWrite: record.sumCacheWrite,
-        sumTokensPerSec: record.sumTokensPerSec,
-        avgCacheHitRate: record.avgCacheHitRate,
-      });
+      monthlyMap.set(month, { ...record, date: month });
     }
   }
 
@@ -2701,8 +2625,7 @@ async function showYear(year: string, ctx: ExtensionContext, pi: ExtensionAPI) {
 
   const total = sumPeriods(monthlyRecords);
   const totalPerSec = monthlyRecords.reduce((sum, r) => sum + r.sumTokensPerSec, 0);
-  // 全年模型明细：按月对逐轮记录归类
-  const raw = await loadRawRecords(`${year}-01-01`, `${year}-12-31`);
+  // 全年模型明细与汇总使用相同的明细快照
   const rawByMonth = new Map<string, RawRecord[]>();
   for (const record of raw) {
     const month = recordDate(record).slice(0, 7);
@@ -2733,18 +2656,8 @@ async function showYear(year: string, ctx: ExtensionContext, pi: ExtensionAPI) {
 }
 
 async function showMonth(month: string, ctx: ExtensionContext, pi: ExtensionAPI) {
-  let records: DailyRecord[] = [];
-  try {
-    records = (await readFile(DAILY_FILE, "utf-8")).trim().split("\n")
-      .filter(Boolean)
-      .map((l) => JSON.parse(l));
-  } catch {
-    // nothing
-  }
-
-  const monthRecords = records
-    .filter((r) => r.date.startsWith(month))
-    .sort((a, b) => a.date.localeCompare(b.date));
+  const raw = await loadRawRecords(`${month}-01`, `${month}-31`);
+  const monthRecords = dailyRecords(raw);
 
   if (monthRecords.length === 0) {
     ctx.ui.notify(`${month} 暂无统计数据`, "info");
@@ -2754,8 +2667,7 @@ async function showMonth(month: string, ctx: ExtensionContext, pi: ExtensionAPI)
   // 累计
   const total = sumPeriods(monthRecords);
   const totalPerSec = monthRecords.reduce((sum, r) => sum + r.sumTokensPerSec, 0);
-  // 该月模型明细：逐轮记录按日期归类
-  const raw = await loadRawRecords(`${month}-01`, `${month}-31`);
+  // 按日期归类模型明细
   const modelsByDate = groupByDate(raw);
   const allModels = groupByModel(raw);
 
@@ -2860,19 +2772,24 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
   // ── model_select: 切换模型后立即切到目标模型的统计 ──
   // KV Cache 按 provider+model 隔离：不切换口径的话，新模型首轮会沿用旧模型的
   // cacheRead 算出「虚假高命中率」。切回用过的模型则自动恢复它自己的历史值。
-  pi.on("model_select", async (event) => {
+  pi.on("model_select", async (event, ctx) => {
     const m = event?.model;
     const nextKey = m ? getModelKey(m.provider, m.id) : stats.activeModelKey;
     if (!nextKey || nextKey === stats.activeModelKey) {
+      if (displayConfig.items.quota && detectAndHandleProviderChange(ctx)) refreshQuotaInBackground(ctx);
       requestFooterRender?.();
       return;
     }
     stats.activeModelKey = nextKey;
     // 新模型先建空桶：CH% 显示为无数据（--）而不是 0%
     if (!hasHistory(nextKey)) ensureModelBucket(nextKey);
-    // 速率/延迟也属于上一个模型的观测值，切模型后不应用来误导当前模型
-    stats.lastTokensPerSec = stats.lastTurnByModel.get(nextKey)?.tokensPerSec ?? 0;
-    stats.lastFirstTokenLatency = 0;
+    // 速率/延迟按模型各自恢复，避免残留上一个模型的观测值
+    const snap = stats.lastTurnByModel.get(nextKey);
+    stats.lastTokensPerSec = snap?.tokensPerSec ?? 0;
+    stats.lastFirstTokenLatency = snap?.firstTokenLatency ?? 0;
+    stats.lastLiveTokenSpeed = null;
+    resetLiveState();
+    if (displayConfig.items.quota && detectAndHandleProviderChange(ctx)) refreshQuotaInBackground(ctx);
     requestFooterRender?.();
   });
 
@@ -2886,13 +2803,7 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
       stats.activeModelKey = getModelKey(ctx.model.provider, ctx.model.id);
     }
 
-    // P1 修复：turn_start 也能触发 provider 变化检测；切换时 force refresh
-    if (ctx.model?.provider !== lastQuotaProvider) {
-      lastQuotaProvider = ctx.model?.provider ?? null;
-      quotaState = null; // 跨 provider 立即清旧 state
-      await refreshQuotaOnce(ctx, true); // force 绕过缓存
-      requestFooterRender?.();
-    }
+    if (displayConfig.items.quota && detectAndHandleProviderChange(ctx)) refreshQuotaInBackground(ctx);
 
     requestFooterRender?.();
   });
@@ -2909,12 +2820,8 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
       streamEvent?.type !== "text_delta" &&
       streamEvent?.type !== "thinking_delta" &&
       streamEvent?.type !== "toolcall_delta"
-    ) {
-      // 非 delta 事件仍需要更新部分状态
-      if (stats.firstTokenTime === 0) stats.firstTokenTime = Date.now();
-      stats.streaming = true;
-      return;
-    }
+    ) return;
+    if (typeof streamEvent.delta !== "string" || !streamEvent.delta.length) return;
 
     // 记录首个 token 到达时间
     if (stats.firstTokenTime === 0) stats.firstTokenTime = Date.now();
@@ -2987,17 +2894,7 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
     const modelKey = getModelKey(provider, modelId);
     const sessionId = ctx.sessionManager.getSessionId?.() ?? "unknown";
 
-    // 口径判定：provider 返回的 input 可能已含缓存（inclusive）。
-    // 必须先归一成「纯新增」再入桶，否则命中率分母会把缓存算两遍，
-    // CH% 被永久钉在 50% 附近（真实值可能 99%）。
-    // 判据是该模型累计的 cacheRead/input 比值，与哪一轮做参照无关。
-    const knownScope = await resolveUsageScope(
-      provider,
-      modelId,
-      usage.input ?? 0,
-      usage.cacheRead ?? 0,
-    );
-    const scope = knownScope ?? "exclusive";
+    const scope = resolveInputScope({ ...usage, provider, api: assistantMsg.api });
     const input = normalizeInputTokens(
       usage.input ?? 0,
       usage.cacheRead ?? 0,
@@ -3019,11 +2916,16 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
     // 花费
     const cost = usage.cost?.total ?? 0;
 
-    // 更新本轮精确值（仅保留展示用的速率/延迟类字段）
-    stats.lastTokensPerSec = tokensPerSec;
-    stats.lastLiveTokenSpeed = liveSpeed;
-    stats.lastFirstTokenLatency = firstTokenLatency;
+    // 单轮消耗归入它自己的模型桶（异步任务/队列可能用别的模型，不能串账）；
+    // footer 的激活模型以 ctx.model 为准，仅当响应属于当前激活模型时更新即时速率/延迟。
+    const activeKey = resolveActiveModelKey(ctx) ?? modelKey;
+    stats.activeModelKey = activeKey;
     stats.streaming = false;
+    if (modelKey === activeKey) {
+      stats.lastTokensPerSec = tokensPerSec;
+      stats.lastLiveTokenSpeed = liveSpeed;
+      stats.lastFirstTokenLatency = firstTokenLatency;
+    }
 
     // 按模型入账 + 全会话汇总
     const bucket = ensureModelBucket(modelKey);
@@ -3033,12 +2935,9 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
       modelKey,
       tokensPerSec,
       cacheHitRate,
+      firstTokenLatency,
       at: Date.now(),
     });
-    // 单轮消耗归入它自己的模型桶（异步任务/队列可能用别的模型，不能串账）；
-    // 但 footer 的激活模型以 ctx.model 为准 —— 它才是右侧显示的那个模型，
-    // 否则异步响应会让 CH% 悄悄跳到别的模型上。
-    stats.activeModelKey = resolveActiveModelKey(ctx) ?? modelKey;
 
     requestFooterRender?.();
 
@@ -3055,7 +2954,7 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
       wordCount,
       cost,
       liveTokenSpeed: liveSpeed,
-    }, sessionId, provider, modelId, knownScope ?? undefined);
+    }, sessionId, provider, modelId, scope);
 
     // 重置 live 状态
     resetLiveState();
@@ -3075,10 +2974,13 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
   pi.on("session_shutdown", async (_event, _ctx) => {
     // 先取消旧命令和回调，再释放本会话持有的资源。
     sessionLifetime?.abort();
+    setAutoStatsEnabled(false);
+    pendingReportDates.clear();
+    quotaCache.clear();
     sessionLifetime = null;
     restartQuotaTimer = null;
-    quotaRefreshInFlight = null;
-    quotaRefreshPendingForce = false;
+    quotaRefreshInFlight.clear();
+    quotaRefreshPendingForce.clear();
     resetSessionStats();
     // 不保留上一个会话的模型指针：新 session 由重放/ctx 重新确定
     stats.activeModelKey = null;
@@ -3093,7 +2995,6 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
     requestFooterRender = null;
     lastQuotaProvider = null;
     quotaState = null;
-    bindMimoFeedback(null, null);
     // 等待已启动或正在启动的监听退出，避免重载后端口仍被旧实例占用。
     await Promise.allSettled([statsServerStarting, server?.close()]);
   });
@@ -3102,16 +3003,11 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     sessionLifetime = new AbortController();
+    setAutoStatsEnabled(true);
     const { signal } = sessionLifetime;
     sessionStartedAt = Date.now();
     await rebuildFromHistory(ctx);
     if (signal.aborted) return;
-    bindMimoFeedback(
-      typeof ctx.ui?.setWorkingMessage === "function"
-        ? (message: string) => { if (!signal.aborted) ctx.ui.setWorkingMessage!(message); }
-        : null,
-      (message: string) => { if (!signal.aborted) ctx.ui.notify(message, "info"); },
-    );
 
     // 套餐用量：加载配置 + 定时刷新
     const loadedTokenConfig = await loadTokenConfig();
@@ -3121,20 +3017,15 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
     displayConfig = loadedDisplayConfig;
     lastQuotaProvider = null; // 强制让 refreshQuota 检测一次
     quotaState = null;
-    // P7 修复：清空所有 plan 的缓存（避免跨 session 复用旧数据）
-    await invalidateAllQuotaCache();
-    if (signal.aborted) return;
-    // 第一次强制刷新（绕缓存）
-    await refreshQuotaOnce(ctx, true);
-    if (signal.aborted) return;
-    requestFooterRender?.();
+    // 首次查询绕过缓存，不能让网络请求阻塞会话和状态栏初始化。
+    if (displayConfig.items.quota) refreshQuotaInBackground(ctx, true);
 
     // 定时器始终使用 session_start 的上下文，不保留 /stats 命令的上下文。
     restartQuotaTimer = () => {
       if (signal.aborted) return;
       if (quotaTimerId) clearInterval(quotaTimerId);
       quotaTimerId = setInterval(async () => {
-        if (signal.aborted) return;
+        if (signal.aborted || !displayConfig.items.quota) return;
         try {
           const changed = (ctx.model?.provider ?? null) !== lastQuotaProvider;
           await refreshQuotaOnce(ctx, changed);
@@ -3186,6 +3077,13 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
             .map(([, v]) => v as string);
 
           const bottomParts: string[] = [theme.fg("dim", cwdPart)];
+          if (displayConfig.quotaPosition === "bottom") {
+            const quotaSeg = formatQuotaSegment(theme, ctx);
+            if (quotaSeg) {
+              bottomParts.push(theme.fg("dim", "│"));
+              bottomParts.push(quotaSeg);
+            }
+          }
           if (otherStatuses.length > 0) {
             bottomParts.push(theme.fg("dim", "│"));
             bottomParts.push(...otherStatuses);
@@ -3203,296 +3101,62 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
   // ── /stats 命令 ─────────────────────────────────────
 
   pi.registerCommand("stats", {
-    description: "Token 统计与网页报表",
+    description: "token统计及状态栏配置",
     handler: withStatsSession(async (args, ctx, signal) => {
       let arg = args.trim();
       const fromMainMenu = !arg;
 
       mainMenu: while (!signal.aborted) {
-        // 无参 → 主菜单：统计查询不再需要记参数，套餐/配置入口也在这里
+        // 无参 → 主菜单：按「常用查询 → 业务配置 → 清理」排序并附实时摘要
         if (!arg) {
-          const main = await ctx.ui.select("Token 统计", [
-            "统计查询",
-            "状态栏配置",
-            "套餐配额配置",
-            "清除历史统计",
-          ]);
+          const allDisplayKeys = DISPLAY_GROUPS.flatMap((g) => g.keys);
+          const enabledCount = allDisplayKeys.filter((k) => displayConfig.items[k]).length;
+          const curProvider = ctx.model?.provider;
+          const planHint = curProvider
+            ? "当前：" + (resolveActivePlan(curProvider)?.name ?? "未启用")
+            : "需先选择模型";
+          const main = await ctx.ui.select("Token 统计与配置", alignMenuRows([
+            ["用量报表", "打开网页统计视图"],
+            ["套餐配额", planHint],
+            ["状态栏配置", `已开 ${enabledCount}/${allDisplayKeys.length}`],
+            ["清除数据", "删除历史统计日志"],
+          ]));
           if (!main || signal.aborted) return;
-          if (main === "清除历史统计") {
+          if (main.startsWith("清除数据")) {
             await purgeData(ctx, pi, signal);
             return;
           }
-          if (main === "统计查询") {
-            // 统计查询直接出网页报表并开浏览器，选中即结束，不回主菜单
-            // （网页已覆盖日/周/月/年所有查询维度，终端不再另列表格入口）
+          if (main.startsWith("用量报表")) {
+            // 直接出网页报表并开浏览器，选中即结束，不回主菜单
             await showHtmlReport(ctx, pi, signal);
             return;
           }
-          if (main === "套餐配额配置") arg = "plan";
-          else if (main === "状态栏配置") arg = "config";
+          if (main.startsWith("套餐配额")) arg = "plan";
+          else if (main.startsWith("状态栏配置")) arg = "config";
           else return;
         }
 
         // 套餐配额配置
-      if (arg === "plan") {
-        const provider = ctx.model?.provider;
-        if (!provider) {
-          ctx.ui.notify("无法获取当前供应商，请先切换对话", "warning");
+        if (arg === "plan") {
+          const outcome = await configureQuotaPlan(ctx, signal);
+          if (signal.aborted || outcome === "done") return;
+          if (fromMainMenu) {
+            ctx.ui.notify("已返回主菜单", "info");
+            arg = "";
+            continue mainMenu;
+          }
           return;
         }
-        // 套餐选择：TUI 用带搜索的单选组件，非 TUI 退回 select。
-        // 前置检查不通过（如缺 Chrome）时留在界面重选；选中后保存并关闭弹窗。
-        while (true) {
-          const choice = await pickQuotaPlan(ctx, provider);
+        if (arg === "config") {
+          await configureStatusBar(ctx, signal);
           if (signal.aborted) return;
-          if (!choice) {
-            // esc：与「状态栏配置」保持一致 —— 回主菜单；直接用 /stats plan 进入则关闭命令
-            if (fromMainMenu) {
-              ctx.ui.notify("已返回主菜单", "info");
-              arg = "";
-              continue mainMenu;
-            }
-            return;
+          if (fromMainMenu) {
+            ctx.ui.notify("已返回主菜单", "info");
+            arg = "";
+            continue mainMenu;
           }
-          const plan = choice === "关闭" ? null : (BUILTIN_PLANS.find((p) => p.name === choice) ?? null);
-          if (choice !== "关闭" && !plan) continue;
-          if (plan) {
-            const prereq = await checkLoginPlanPrereq(plan);
-            if (signal.aborted) return;
-            if (prereq) {
-              ctx.ui.notify("无法启用「" + plan.name + "」\n" + prereq, "warning");
-              continue; // 留在选择界面重选
-            }
-          }
-          await applyQuotaPlan(ctx, provider, plan, signal);
-          return; // 选中即关闭弹窗
+          return;
         }
-      }
-      if (arg === "config") {
-        configMenu: while (!signal.aborted) {
-        const allDisplayKeys = DISPLAY_GROUPS.flatMap((g) => g.keys);
-        const enabledCount = allDisplayKeys.filter((k) => displayConfig.items[k]).length;
-        const subChoice = await ctx.ui.select("状态栏配置", [
-          "显示内容    已开 " + enabledCount + "/" + allDisplayKeys.length,
-          "显示精度    " + precisionSummary(displayConfig.precision),
-          "上下文样式  " + (CONTEXT_STYLE_ITEMS.find((i) => i.value === displayConfig.contextStyle)?.label ?? displayConfig.contextStyle),
-          "速率样式    " + (SPEED_STYLE_ITEMS.find((i) => i.value === displayConfig.speedStyle)?.label ?? displayConfig.speedStyle),
-          "套餐样式    " + (QUOTA_STYLE_ITEMS.find((i) => i.value === displayConfig.quotaStyle)?.label ?? displayConfig.quotaStyle),
-          "查询间隔    " + (tokenConfig?.ttl || 60) + "s",
-          "查询超时    " + Math.round((tokenConfig?.quotaTimeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS) / 1000) + "s",
-          "恢复默认",
-        ]);
-        if (signal.aborted) return;
-        if (!subChoice) {
-          // esc：退回上一层（主菜单）；直接用 /stats config 进入则关闭命令
-          if (fromMainMenu) ctx.ui.notify("已返回主菜单", "info");
-          break configMenu;
-        }
-
-        if (subChoice.startsWith("显示内容")) {
-          // 分组勾选面板：右侧示例值随精度联动，ctrl+s 保存并实时刷新 footer
-          if (ctx.mode === "tui" && typeof ctx.ui?.custom === "function") {
-            const entries: ToggleEntry[] = DISPLAY_GROUPS.flatMap((g) =>
-              g.keys.map((k) => ({
-                id: k,
-                primary: DISPLAY_ITEM_NAMES[k],
-                badge: displayItemPreview(k, displayConfig),
-                group: g.group,
-              })),
-            );
-            const initialMarked = allDisplayKeys.filter((k) => displayConfig.items[k]);
-            await ctx.ui.custom<string[] | null>(
-              (tui: any, theme: any, keybindings: any, done: (value: string[] | null) => void) =>
-                new ToggleSelectorComponent(
-                  tui,
-                  {
-                    title: "状态栏显示内容",
-                    subtitle: "勾选 = 在 footer 中显示该项（右侧为当前精度下的效果）",
-                    countLabel: "显示",
-                  },
-                  entries,
-                  initialMarked,
-                  keybindings,
-                  theme,
-                  done,
-                  async (ids) => {
-                    if (signal.aborted) return;
-                    const marked = new Set(ids);
-                    displayConfig = {
-                      ...displayConfig,
-                      items: Object.fromEntries(
-                        allDisplayKeys.map((k) => [k, marked.has(k)]),
-                      ) as Record<DisplayKey, boolean>,
-                    };
-                    await saveDisplayConfig(displayConfig);
-                    if (!signal.aborted) requestFooterRender?.();
-                  },
-                ),
-            );
-          } else {
-            // 非 TUI：循环 select 切换
-            while (!signal.aborted) {
-              const options = allDisplayKeys.map(
-                (k) => `${displayConfig.items[k] ? "[✓]" : "[ ]"} ${DISPLAY_ITEM_NAMES[k]}  ${displayItemPreview(k, displayConfig)}`,
-              );
-              options.push("完成");
-              const choice = await ctx.ui.select("选择要切换显示的项目", options);
-              if (!choice || choice === "完成" || signal.aborted) break;
-              const idx = options.indexOf(choice);
-              if (idx >= 0 && idx < allDisplayKeys.length) {
-                const key = allDisplayKeys[idx];
-                displayConfig = {
-                  ...displayConfig,
-                  items: { ...displayConfig.items, [key]: !displayConfig.items[key] },
-                };
-                await saveDisplayConfig(displayConfig);
-                requestFooterRender?.();
-              }
-            }
-          }
-        } else if (subChoice.startsWith("显示精度")) {
-          precisionMenu: while (!signal.aborted) {
-            const P = displayConfig.precision;
-            const pChoice = await ctx.ui.select("显示精度（各部分独立设置）", [
-              "上下文百分比    当前 " + P.contextPercent + " 位",
-              "缓存命中率      当前 " + P.cacheHitPercent + " 位",
-              "套餐余量百分比  当前 " + P.quotaPercent + " 位",
-              "token 精度      当前 " + (P.token === "auto" ? "自适应" : P.token + " 位"),
-              "速率小数位      当前 " + P.speed + " 位",
-              "会话花费金额    当前 " + P.costAmount + " 位",
-              "套餐余额金额    当前 " + P.balanceAmount + " 位",
-            ]);
-            if (!pChoice || signal.aborted) break precisionMenu;
-            const apply = async <K extends keyof PrecisionConfig>(key: K, value: PrecisionConfig[K]) => {
-              if (signal.aborted) return;
-              displayConfig = { ...displayConfig, precision: { ...displayConfig.precision, [key]: value } };
-              await saveDisplayConfig(displayConfig);
-              if (signal.aborted) return;
-              // 套餐段的 display 是已格式化的字符串，需重新格式化（缓存命中不重发请求）
-              await refreshQuotaOnce(ctx);
-              if (!signal.aborted) requestFooterRender?.();
-            };
-            /** 0/1/2 位选择，示例值随选项实时展示 */
-            const pickDigits = async (title: string, sample: (d: number) => string) => {
-              const c = await ctx.ui.select(title, [0, 1, 2].map((d) => `${d} 位    ${sample(d)}`));
-              const d = c ? parseInt(c[0], 10) : NaN;
-              return Number.isNaN(d) ? null : (d as 0 | 1 | 2);
-            };
-            /** 1/2 位选择（金额） */
-            const pickAmount = async (title: string, sample: (d: number) => string) => {
-              const c = await ctx.ui.select(title, [1, 2].map((d) => `${d} 位    ${sample(d)}`));
-              const d = c ? parseInt(c[0], 10) : NaN;
-              return Number.isNaN(d) ? null : (d as 1 | 2);
-            };
-            if (pChoice.startsWith("上下文百分比")) {
-              const d = await pickDigits("上下文占用百分比小数位", (d) => formatPercent(5.3, d) + "/" + formatTokens(1000000, P.token));
-              if (d !== null && d !== P.contextPercent) await apply("contextPercent", d);
-            } else if (pChoice.startsWith("缓存命中率")) {
-              const d = await pickDigits("缓存命中率小数位（惯例为整数）", (d) => "CH " + formatPercent(82.4, d));
-              if (d !== null && d !== P.cacheHitPercent) await apply("cacheHitPercent", d);
-            } else if (pChoice.startsWith("套餐余量")) {
-              const d = await pickDigits("套餐余量百分比小数位", (d) => "5h: " + formatPercent(89.34, d) + " ⏱ 4h15m");
-              if (d !== null && d !== P.quotaPercent) await apply("quotaPercent", d);
-            } else if (pChoice.startsWith("token")) {
-              const c = await ctx.ui.select("token 精度（自适应最省心）", [
-                "自适应    " + formatTokens(128400, "auto"),
-                "整数      " + formatTokens(128400, 0),
-                "1 位小数  " + formatTokens(128400, 1),
-              ]);
-              const t = c ? (c.startsWith("整数") ? 0 : c.startsWith("1 位") ? 1 : "auto") : null;
-              if (t !== null && t !== P.token) await apply("token", t as TokenPrecision);
-            } else if (pChoice.startsWith("速率")) {
-              const d = await pickDigits("速率小数位", (d) => formatSpeed(77.7, d) + " t/s");
-              if (d !== null && d !== P.speed) await apply("speed", d);
-            } else if (pChoice.startsWith("会话花费")) {
-              const d = await pickAmount("会话花费金额小数位", (d) => formatAmount(0.124, d));
-              if (d !== null && d !== P.costAmount) await apply("costAmount", d);
-            } else {
-              const d = await pickAmount("套餐余额金额小数位", (d) => formatAmount(12.34, d, "¥"));
-              if (d !== null && d !== P.balanceAmount) await apply("balanceAmount", d);
-            }
-          }
-        } else if (subChoice.startsWith("上下文样式")) {
-          await pickStyleOption(ctx, "上下文样式", CONTEXT_STYLE_ITEMS, displayConfig.contextStyle, async (v) => {
-            if (signal.aborted) return;
-            displayConfig = { ...displayConfig, contextStyle: v };
-            await saveDisplayConfig(displayConfig);
-            requestFooterRender?.();
-          });
-        } else if (subChoice.startsWith("速率样式")) {
-          await pickStyleOption(ctx, "速率样式", SPEED_STYLE_ITEMS, displayConfig.speedStyle, async (v) => {
-            if (signal.aborted) return;
-            displayConfig = { ...displayConfig, speedStyle: v };
-            await saveDisplayConfig(displayConfig);
-            requestFooterRender?.();
-          });
-        } else if (subChoice.startsWith("套餐样式")) {
-          await pickStyleOption(ctx, "套餐样式", QUOTA_STYLE_ITEMS, displayConfig.quotaStyle, async (v) => {
-            if (signal.aborted) return;
-            displayConfig = { ...displayConfig, quotaStyle: v };
-            await saveDisplayConfig(displayConfig);
-            if (signal.aborted) return;
-            // 缓存数据重新格式化即可，不必重新请求接口
-            await refreshQuotaOnce(ctx);
-            if (!signal.aborted) requestFooterRender?.();
-          });
-        } else if (subChoice.startsWith("查询间隔")) {
-          const input = await ctx.ui.input("输入刷新间隔（秒）", String(tokenConfig?.ttl || 60));
-          if (signal.aborted) return;
-          if (input) {
-            const sec = parseInt(input, 10);
-            if (Number.isNaN(sec) || sec < 10) {
-              ctx.ui.notify("查询间隔必须 >= 10 秒", "warning");
-            } else {
-              tokenConfig = tokenConfig
-                ? { ...tokenConfig, ttl: sec }
-                : { ...DEFAULT_TOKEN_CONFIG, ttl: sec };
-              await saveTokenConfig(tokenConfig);
-              if (signal.aborted) return;
-              restartQuotaTimer?.();
-              ctx.ui.notify("查询间隔已设为 " + sec + " 秒", "info");
-            }
-          }
-        } else if (subChoice.startsWith("查询超时")) {
-          const curSec = Math.round((tokenConfig?.quotaTimeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS) / 1000);
-          const input = await ctx.ui.input("输入配额查询超时（秒）", String(curSec));
-          if (signal.aborted) return;
-          if (input) {
-            const sec = parseInt(input, 10);
-            if (Number.isNaN(sec) || sec < 1 || sec > 120) {
-              ctx.ui.notify("查询超时必须在 1-120 秒之间", "warning");
-            } else {
-              tokenConfig = {
-                providerPlans: tokenConfig?.providerPlans ?? {},
-                ttl: tokenConfig?.ttl ?? 60,
-                quotaTimeoutMs: sec * 1000,
-              };
-              await saveTokenConfig(tokenConfig);
-              if (signal.aborted) return;
-              ctx.ui.notify("查询超时已设为 " + sec + " 秒", "info");
-              // 立即用新超时跑一次，便于当场确认是否生效
-              await refreshQuotaOnce(ctx, true);
-              if (!signal.aborted) requestFooterRender?.();
-            }
-          }
-        } else if (subChoice === "恢复默认") {
-          const ok = await ctx.ui.confirm("恢复默认", "显示项、精度、样式全部恢复默认？");
-          if (ok && !signal.aborted) {
-            displayConfig = normalizeDisplayConfig({});
-            await saveDisplayConfig(displayConfig);
-            if (signal.aborted) return;
-            requestFooterRender?.();
-            ctx.ui.notify("已恢复默认显示配置", "info");
-          }
-        }
-        continue configMenu;
-        }
-        if (fromMainMenu) {
-          arg = "";
-          continue mainMenu;
-        }
-        return;
-      }
 
       if (arg === "today" || arg === "day") {
         await showDay(getDateStr(), ctx, pi);
@@ -3517,7 +3181,7 @@ export default function tokenStatsExtension(pi: ExtensionAPI) {
       } else if (arg === "models" || arg === "model") {
         // 按模型归类：默认最近 7 天
         await showByModel(
-          getDateStr(Date.now() - 7 * 24 * 60 * 60 * 1000),
+          daysAgo(6),
           getDateStr(),
           ctx,
           pi,

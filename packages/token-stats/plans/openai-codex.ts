@@ -87,6 +87,8 @@ export const openAICodexPlan: TokenPlan = {
         weekly?.resetMs,
         ctx.style,
         ctx.percentDigits,
+        null,
+        ctx.content,
       ),
       color: quotaColor(fiveHour?.remaining ?? 100, weekly?.remaining ?? 100),
     };
