@@ -1,6 +1,6 @@
 {
   "name": "@liziy/token-stats",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "pi 的 Token 用量与配额监控扩展 —— footer 实时显示 token 用量、缓存命中率、输出速率、上下文占用，以及 Codex/MiniMax/GLM/Kimi/DeepSeek/mimo/OpenAI格式客户端通用套餐配额；JSONL 按模型分桶记录 + /stats 网页报表与多维查询",
   "keywords": [
     "pi-extension",

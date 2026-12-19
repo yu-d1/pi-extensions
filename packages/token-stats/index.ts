@@ -372,6 +372,21 @@ function fitSegments(segs: MetricSeg[], budget: number): string[] {
 /** 会话开始时间（elapsed 段用） */
 let sessionStartedAt = 0;
 
+/** context-fold 折叠后会通过共享注册表提供校正估算；只在宿主退回本地估算时返回 */
+function readSharedContextEstimate(ctx: ExtensionContext): { tokens: number; window: number } | undefined {
+  const host = globalThis as Record<PropertyKey, unknown>;
+  const registry = host[Symbol.for("pi-extensions.context-usage")] as
+    { providers?: Set<(c: ExtensionContext) => { tokens: number; window: number } | undefined> } | undefined;
+  if (!registry?.providers) return undefined;
+  for (const provider of registry.providers) {
+    try {
+      const value = provider(ctx);
+      if (value && value.window > 0 && value.tokens > 0) return value;
+    } catch { /* ignore */ }
+  }
+  return undefined;
+}
+
 function buildMetricSegments(theme: ExtensionContext["ui"]["theme"], ctx: ExtensionContext): MetricSeg[] {
   const P = displayConfig.precision;
   const cfg = displayConfig.items;
@@ -461,9 +476,14 @@ function buildMetricSegments(theme: ExtensionContext["ui"]["theme"], ctx: Extens
   if (cfg.context) {
     try {
       const cu = ctx.getContextUsage();
-      const ctxWindow = cu?.contextWindow ?? ctx.model?.contextWindow ?? 0;
-      const ctxPercent = typeof cu?.percent === "number" ? cu.percent : null;
-      const ctxUsed = ctxPercent !== null && ctxWindow > 0 ? Math.round((ctxWindow * ctxPercent) / 100) : 0;
+      const shared = readSharedContextEstimate(ctx);
+      const ctxWindow = shared?.window ?? cu?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+      const ctxPercent = shared && ctxWindow > 0
+        ? (shared.tokens * 100) / ctxWindow
+        : typeof cu?.percent === "number" ? cu.percent : null;
+      const ctxUsed = shared && ctxWindow > 0
+        ? shared.tokens
+        : ctxPercent !== null && ctxWindow > 0 ? Math.round((ctxWindow * ctxPercent) / 100) : 0;
       const ctxStyle = displayConfig.contextStyle ?? "pct-window";
       let ctxStr: string;
       if (ctxWindow > 0 && ctxPercent !== null) {
@@ -472,10 +492,10 @@ function buildMetricSegments(theme: ExtensionContext["ui"]["theme"], ctx: Extens
             ctxStr = `${formatTokens(ctxUsed, P.token)}/${formatTokens(ctxWindow, P.token)}`;
             break;
           case "pct":
-            ctxStr = formatPercent(ctxPercent, P.contextPercent);
+            ctxStr = `${formatPercent(ctxPercent, P.contextPercent)}`;
             break;
           case "used":
-            ctxStr = formatTokens(ctxUsed, P.token);
+            ctxStr = `${formatTokens(ctxUsed, P.token)}`;
             break;
           case "bar":
             ctxStr = `${progressBar(ctxPercent)} ${formatPercent(ctxPercent, P.contextPercent)}`;
