@@ -6,10 +6,21 @@ export interface FoldRecord {
   headEntryId: string;
   summary: string;
   topic?: string;
+  reason?: string;
   tokensBefore: number;
   tokensAfter: number;
   createdAt: number;
   merged?: boolean;
+  /** 旧版本记录未标记类型，均为历史摘要。 */
+  kind?: "work" | "archive";
+  /** 待写入时只编辑这些可见条目，entryIds 则始终指向所有原文。 */
+  targets?: string[];
+}
+
+export interface FoldChange {
+  reason: string;
+  before: number;
+  after: number;
 }
 
 export interface FoldState {
@@ -17,7 +28,13 @@ export interface FoldState {
   nextSeq: number;
   lastFoldTokens: number;
   baselinePending: boolean;
+  lastChange?: FoldChange;
+  rebalanceWork: boolean;
   tokenScale: number;
+  /** 系统提示与工具定义的固定开销（校正后的 token），由两次真实用量拟合 */
+  tokenFixed: number;
+  /** 上一轮运行期检查时的执行过程原文估算，用于判断单步异常增量 */
+  runningProcess: number;
   /** 控制器同时作为任务身份，旧任务不得修改新任务的状态。 */
   task?: AbortController;
   pending?: FoldRecord[];
@@ -33,7 +50,11 @@ export function createState(): FoldState {
     nextSeq: 1,
     lastFoldTokens: 0,
     baselinePending: false,
+    lastChange: undefined,
+    rebalanceWork: false,
     tokenScale: 0,
+    tokenFixed: 0,
+    runningProcess: 0,
     task: undefined,
     pending: undefined,
     batchTotal: 0,
@@ -76,6 +97,7 @@ function readRecord(data: unknown): FoldRecord | undefined {
     tokensAfter: typeof d.tokensAfter === "number" ? d.tokensAfter : 0,
     createdAt: typeof d.createdAt === "number" ? d.createdAt : 0,
     merged: d.merged === true,
+    kind: d.kind === "work" || d.kind === "archive" ? d.kind : undefined,
   };
 }
 
@@ -83,7 +105,14 @@ function readRecord(data: unknown): FoldRecord | undefined {
 export function rebuildFromBranch(state: FoldState, branch: SessionEntry[], projection: ProjectedSessionEntry[]): void {
   const latest = new Map<string, FoldRecord>();
   const positions = new Map<string, number>();
+  state.lastChange = undefined;
   for (const [i, entry] of branch.entries()) {
+    if (entry.type === "custom" && entry.customType === "fold-stats") {
+      const change = entry.data as Partial<FoldChange> | undefined;
+      if (typeof change?.reason === "string" && typeof change.before === "number" && typeof change.after === "number") {
+        state.lastChange = { reason: change.reason, before: change.before, after: change.after };
+      }
+    }
     positions.set(entry.id, i);
     if (entry.type !== "custom" || entry.customType !== "fold-record") continue;
     const record = readRecord(entry.data);
@@ -102,7 +131,7 @@ export function rebuildFromBranch(state: FoldState, branch: SessionEntry[], proj
     if (head.role !== "user" && head.role !== "assistant" && head.role !== "toolResult") continue;
     const content = head.content;
     const first = typeof content === "string" ? content : content[0]?.type === "text" ? content[0].text : "";
-    if (!first.startsWith("[历史摘要 " + record.blockId + " ·")) continue;
+    if (!first.startsWith("[" + recordLabel(record) + " " + record.blockId + " ·")) continue;
     if (record.merged) {
       record.entryIds.sort((a, b) => (positions.get(a) ?? Infinity) - (positions.get(b) ?? Infinity));
     }
@@ -111,15 +140,8 @@ export function rebuildFromBranch(state: FoldState, branch: SessionEntry[], proj
   state.records = active;
 }
 
-export function foldedEntryIds(state: FoldState, branch: SessionEntry[]): Set<string> {
-  const ids = new Set<string>();
-  for (const record of state.records.values()) {
-    for (const id of record.entryIds) ids.add(id);
-  }
-  for (const entry of branch) {
-    if (entry.type === "context_edit") ids.add(entry.targetId);
-  }
-  return ids;
+export function recordLabel(record: FoldRecord): string {
+  return record.kind === "work" ? "工作记忆" : record.kind === "archive" ? "过程归档" : "历史摘要";
 }
 
 /** 投影按历史位置排列，不能用块编号或 merged 推测时间。 */
@@ -130,5 +152,6 @@ export function sortedRecords(state: FoldState): FoldRecord[] {
 /** 请求预览期间新旧编号都可显式召回，all 只返回一份历史。 */
 export function recallRecords(state: FoldState): FoldRecord[] {
   const pending = state.pending ?? [];
-  return pending.some((r) => r.merged) ? pending : [...sortedRecords(state), ...pending];
+  const replaced = new Set(pending.flatMap((r) => r.targets ?? r.entryIds));
+  return [...sortedRecords(state).filter((r) => !replaced.has(r.headEntryId)), ...pending];
 }

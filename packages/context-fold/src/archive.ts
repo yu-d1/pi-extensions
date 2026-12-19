@@ -1,0 +1,303 @@
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
+import type { ProjectedSessionEntry, SessionBoundaryDraft, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import { effectiveBudgets, type FoldConfig } from "./config.js";
+import { summaryContent } from "./fold.js";
+import { reserveBlockIds, sortedRecords, type FoldRecord, type FoldState } from "./state.js";
+import { estimateTokensFromSummary } from "./tokens.js";
+
+type Entry = SessionMessageEntry;
+interface Group {
+  entries: Entry[];
+  tokens: number;
+}
+
+export interface Turn {
+  user: Entry;
+  answer?: Entry;
+  /** 后面已有用户消息（包括被历史摘要替换的用户消息），不再是当前执行现场。 */
+  superseded: boolean;
+  answerTokens: number;
+  groups: Group[];
+  memory: FoldRecord[];
+  protected: boolean;
+}
+
+export function body(entry: Entry): string {
+  const m = entry.message;
+  if (m.role !== "user" && m.role !== "assistant" && m.role !== "toolResult") return "";
+  return typeof m.content === "string" ? m.content :
+    m.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+}
+
+export function size(entry: Entry): number {
+  return estimateTokens(entry.message as Parameters<typeof estimateTokens>[0]);
+}
+
+/** 从实际投影读取，不能把其他插件删掉的内容重新交给模型。 */
+export function inspect(projection: ProjectedSessionEntry[], state: FoldState) {
+  const records = new Map(sortedRecords(state).map((r) => [r.headEntryId, r]));
+  const edited = new Set<string>();
+  const answers = new Set<string>();
+  for (const { sourceEntry: e } of projection) {
+    if (e.type === "context_edit") {
+      edited.add(e.targetId);
+      answers.delete(e.targetId);
+    }
+    if (e.type === "custom" && e.customType === "fold-answer" && typeof e.data === "string") answers.add(e.data);
+  }
+  const turns: Turn[] = [];
+  const visible: Entry[] = [];
+  let turn: Turn | undefined;
+  let process: Entry[] = [];
+
+  function finish(superseded: boolean) {
+    if (!turn) return;
+    turn.superseded = superseded;
+    const last = process[process.length - 1];
+    const m = last?.message;
+    if (m?.role === "assistant" && m.stopReason === "stop" &&
+        !m.content.some((p) => p.type === "toolCall") && body(last).trim()) {
+      turn.answer = process.pop();
+      turn.answerTokens = estimateTokensFromSummary(body(last));
+    }
+    // 一次并发调用的所有结果必须齐全且唯一。残缺轮次连同用户指令一起保护。
+    for (let i = 0; i < process.length;) {
+      const first = process[i++];
+      if (first.message.role !== "assistant") {
+        turn.protected = true;
+        break;
+      }
+      const calls = first.message.content.flatMap((p) => p.type === "toolCall" ? [p.id] : []);
+      const pending = new Set(calls);
+      const entries = [first];
+      while (pending.size && i < process.length) {
+        const result = process[i++];
+        if (result.message.role !== "toolResult" || !pending.delete(result.message.toolCallId)) {
+          turn.protected = true;
+          break;
+        }
+        entries.push(result);
+      }
+      if (pending.size || calls.length !== entries.length - 1) {
+        turn.protected = true;
+        break;
+      }
+      turn.groups.push({ entries, tokens: entries.reduce((sum, e) => sum + size(e), 0) });
+    }
+    process = [];
+  }
+
+  for (const { sourceEntry, messages } of projection) {
+    if (sourceEntry.type !== "message") continue;
+    const m = messages[0];
+    if (!m || (m.role !== "user" && m.role !== "assistant" && m.role !== "toolResult")) continue;
+    const entry: Entry = { ...sourceEntry, message: m };
+    visible.push(entry);
+    const record = records.get(entry.id);
+    if (record) {
+      if (m.role === "user") {
+        finish(true);
+        turn = undefined;
+      } else if (record.kind) turn?.memory.push(record);
+      continue;
+    }
+    if (m.role === "user") {
+      finish(true);
+      turn = { user: entry, superseded: false, answerTokens: 0, groups: [], memory: [], protected: false };
+      turns.push(turn);
+    } else if (turn) process.push(entry);
+    if (turn && edited.has(entry.id) && !answers.has(entry.id)) turn.protected = true;
+  }
+  finish(false);
+  return { turns, visible };
+}
+
+export type View = ReturnType<typeof inspect>;
+
+function eligibleGroups(turn: Turn): Group[] {
+  if (turn.protected || (!turn.answer && !turn.superseded)) return [];
+  return turn.answer ? turn.groups : turn.groups.filter((group) => group.entries.length > 1);
+}
+
+/** 统一按当前可见投影计量。返回未校正的估算，比较预算时只乘一次系数。 */
+export function measureUsage(view: View, state: FoldState, pending: FoldRecord[] = [], stripped = new Set<string>()) {
+  const replaced = new Set(pending.flatMap((r) => r.targets ?? r.entryIds));
+  const records = [...sortedRecords(state).filter((r) => !replaced.has(r.headEntryId)), ...pending];
+  const heads = new Set(records.map((r) => r.headEntryId));
+  let memory = 0, summaries = 0, indexes = 0;
+  for (const r of records) {
+    if (r.kind === "work") memory += r.tokensAfter;
+    else if (r.kind === "archive") indexes += r.tokensAfter;
+    else summaries += r.tokensAfter;
+  }
+  let users = 0, answers = 0, process = 0, interrupted = 0, removed = 0;
+  for (const turn of view.turns) {
+    if (replaced.has(turn.user.id)) continue;
+    if (!turn.protected && turn.answer) {
+      users += size(turn.user);
+      answers += turn.answerTokens;
+      if (stripped.has(turn.answer.id)) removed += Math.max(0, size(turn.answer) - turn.answerTokens);
+    }
+    for (const group of eligibleGroups(turn)) {
+      if (replaced.has(group.entries[0].id)) continue;
+      process += group.tokens;
+      if (!turn.answer) interrupted += group.tokens;
+    }
+  }
+  // 当前轮、残缺调用、中断时保留的指令和未剥离的思考不消耗已完成问答的预算。
+  const raw = view.visible.reduce((sum, entry) =>
+    sum + (replaced.has(entry.id) || heads.has(entry.id) ? 0 : size(entry)), 0);
+  const live = Math.max(0, raw - users - answers - process - removed);
+  const history = users + answers + summaries + indexes;
+  const work = memory + process;
+  return { records, replaced, memory, summaries, indexes, users, answers, process, interrupted,
+    live, history, work, total: live + history + work };
+}
+
+function clip(text: string, max: number): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > max ? line.slice(0, max) + "…" : line;
+}
+
+/** 不凭「已完成」等回复措辞猜测整个开发任务结束。仅信任明确的任务快照。 */
+function taskStatus(groups: Group[]) {
+  for (let i = groups.length - 1; i >= 0; i--) {
+    for (const { message } of [...groups[i].entries].reverse()) {
+      if (message.role !== "toolResult" || message.toolName !== "todo" || message.isError) continue;
+      const details = message.details as { tasks?: { status: string; subject: string }[]; error?: unknown } | undefined;
+      if (details?.error || !Array.isArray(details?.tasks)) continue;
+      const tasks = details.tasks.filter((t) => t && typeof t.subject === "string" && t.status !== "deleted");
+      if (!tasks.length) continue;
+      const open = tasks.filter((t) => t.status !== "completed");
+      return open.length ? "待处理：" + clip(open.map((t) => t.subject).join("；"), 600) : "任务清单已完成";
+    }
+  }
+  return "";
+}
+
+/** 只摘取可验证的现场信息，不把思考、整段参数、源代码或成功的读取结果抄入记忆。 */
+function notes(groups: Group[], chars: number): string {
+  const facts = new Set<string>();
+  const files = new Set<string>();
+  const progress = new Set<string>();
+  const evidence = new Set<string>();
+  for (const group of groups) {
+    const [call, ...results] = group.entries;
+    if (call.message.role !== "assistant") continue;
+    const detail = clip(body(call), 480);
+    if (detail) progress.add(detail);
+    for (const part of call.message.content) {
+      if (part.type !== "toolCall") continue;
+      const result = results.find((e) => e.message.role === "toolResult" && e.message.toolCallId === part.id);
+      if (!result || result.message.role !== "toolResult") continue;
+      const args = part.arguments;
+      const path = args?.path ?? args?.file_path;
+      const name = part.name + (typeof path === "string" ? " " + clip(path, 180) : "");
+      if (result.message.isError) facts.add(name + " 失败：" + clip(body(result).slice(-600), 600));
+      else if (part.name === "ask_user_question") facts.add("用户选择：" + clip(body(result), 800));
+      else if (part.name === "todo") continue;
+      else if (part.name === "edit" || part.name === "write") facts.add("已修改：" + name);
+      else if (typeof path === "string") files.add(name);
+      else if (part.name === "bash" || part.name === "powershell") {
+        evidence.add(name + " 结果片段：" + clip(body(result).slice(-280), 280));
+      } else files.add(name);
+    }
+  }
+  const lines = [...[...facts].reverse(), ...[...progress].reverse(), ...[...files].reverse(), ...[...evidence].reverse()];
+  return lines.join("\n").slice(0, chars);
+}
+
+/**
+ * 本地归档不等待模型。
+ *
+ * 运行期只压缩早期已配对的工具组，最后一组留给下一次推理；
+ * 任务结束后工作区超出上限才回落；按完整工具组保留最近原文，跳过放不下的组。
+ */
+export function planArchive(
+  projection: ProjectedSessionEntry[], state: FoldState, config: FoldConfig, window: number,
+  phase: "running" | "settled" | "manual", pending: FoldRecord[] = [],
+): { answers: SessionBoundaryDraft[]; records: FoldRecord[] } {
+  const answers: SessionBoundaryDraft[] = [];
+  const records: FoldRecord[] = [];
+  if (!config.enabled || (phase === "settled" && config.archiveMode === "off")) return { answers, records };
+  const view = inspect(projection, state);
+  const usage = measureUsage(view, state, pending);
+  const excluded = usage.replaced;
+  const budgets = effectiveBudgets(config, window);
+  const scale = state.tokenScale || 1;
+  const planned: { active: boolean; eligible: Group[] }[] = [];
+  for (const turn of view.turns) {
+    if (turn.protected || excluded.has(turn.user.id)) continue;
+    // 用户中途停止或插入新需求时不一定有最终回答。只保护仍有可能继续的末轮，
+    // 更早的完整工具组可归档，保留用户指令及失败/中断的末条响应。
+    const active = !turn.answer && !turn.superseded;
+    if (active && phase !== "running") continue;
+    const answer = turn.answer?.message;
+    if (turn.answer && !excluded.has(turn.answer.id) && answer?.role === "assistant" && answer.content.some((p) => p.type === "thinking")) {
+      answers.push({ type: "context_edit", targetId: turn.answer.id,
+        replacement: { content: answer.content.filter((p) => p.type === "text") } });
+      answers.push({ type: "custom", customType: "fold-answer", data: turn.answer.id });
+    }
+    const eligible = (active ? turn.groups : eligibleGroups(turn))
+      .filter((group) => !group.entries.some((e) => excluded.has(e.id)));
+    if (eligible.length) planned.push({ active, eligible });
+  }
+
+  const smart = phase === "settled" && config.archiveMode === "smart" && budgets.work > 0;
+  if (smart && usage.work * scale <= budgets.work) return { answers, records };
+
+  const target = Math.floor(budgets.low(budgets.work) / scale);
+  // 先试排原文，再按新记忆的实际长度扣减余量。试排不占用正式块编号。
+  const build = (reserve: number) => {
+    const result: FoldRecord[] = [];
+    let remaining = Math.max(0, target - usage.memory - reserve);
+    const archived = new Map<Group[], Group[]>();
+    for (let i = planned.length - 1; i >= 0; i--) {
+      const { active, eligible } = planned[i];
+      if (!smart && !active) {
+        archived.set(eligible, eligible);
+        continue;
+      }
+      const remove: Group[] = [];
+      for (let j = eligible.length - 1; j >= 0; j--) {
+        const group = eligible[j];
+        // 运行中最新一组即使超预算也必须保留；结束后大组不阻断较早的小组。
+        if (group.tokens <= remaining || (active && j === eligible.length - 1)) {
+          remaining = Math.max(0, remaining - group.tokens);
+        } else remove.push(group);
+      }
+      archived.set(eligible, remove.reverse());
+    }
+    for (const { active, eligible } of planned) {
+      const groups = archived.get(eligible)!;
+      if (!groups.length) continue;
+      const before = groups.reduce((n, g) => n + g.tokens, 0);
+      if (active && before * scale < budgets.minFold) continue;
+      const ids = groups.flatMap((group) => group.entries.map((e) => e.id));
+      const extract = (active || config.archiveMode !== "all") && budgets.work > 0;
+      const status = extract ? taskStatus(groups) : "";
+      const closed = !active && status === "任务清单已完成";
+      const chars = Math.min(Math.max(0, target - 80) * 4, before * 2, closed ? 1_200 : Infinity);
+      const summary = extract ? [status, notes(groups, chars)].filter(Boolean).join("\n").slice(0, chars) : "";
+      const record: FoldRecord = {
+        blockId: "b" + (state.nextSeq + result.length), kind: summary && !closed ? "work" : "archive",
+        headEntryId: ids[0], entryIds: ids, summary, tokensBefore: before, tokensAfter: 0, createdAt: Date.now(),
+        reason: phase === "manual" ? "手动归档" : active || phase === "running" ? "异常增量归档" :
+          smart ? "工作区超出预算" : "全部归档",
+      };
+      record.tokensAfter = estimateTokensFromSummary(summaryContent(record)[0].text);
+      if (record.tokensAfter < before) result.push(record);
+    }
+    return result;
+  };
+
+  let result = build(0);
+  if (smart) {
+    const projected = measureUsage(view, state, [...pending, ...result]);
+    if (projected.work > target && projected.process > 0) {
+      result = build(Math.max(0, projected.memory - usage.memory));
+    }
+  }
+  reserveBlockIds(state, result.length);
+  return { answers, records: result };
+}

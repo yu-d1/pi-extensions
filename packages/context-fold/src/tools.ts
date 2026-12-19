@@ -1,8 +1,11 @@
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { batchModeLabel, canFoldWindow, effectiveFoldAt, foldModelsLabel, loadConfig, safetyFoldAt, tokenLabel } from "./config.js";
+import { ARCHIVE_MODES, batchModeLabel, canFoldWindow, effectiveBudgets, effectiveFoldAt, foldModelsLabel,
+  loadConfig, presetLabel, ratioLabel, safetyFoldAt, tokenLabel } from "./config.js";
+import { inspect, measureUsage } from "./archive.js";
 import { renderEntry } from "./prompt.js";
-import { recallRecords, sortedRecords, type FoldRecord, type FoldState } from "./state.js";
+import { computeCalibration } from "./tokens.js";
+import { recallRecords, recordLabel, sortedRecords, type FoldRecord, type FoldState } from "./state.js";
 
 const RECALL_MAX_CHARS = 30_000;
 
@@ -14,7 +17,7 @@ export function registerTools(pi: ExtensionAPI, state: FoldState): void {
   pi.registerTool({
     name: "recall",
     label: "取回折叠内容",
-    description: "取回折叠块原文。可按关键词筛选消息、分段读取或按图片序号取回单张图片。",
+    description: "取回历史摘要、工作记忆或过程归档的原文。可按关键词筛选消息、分段读取或按序号取回图片。",
     promptSnippet: "摘要不足时取回原文。优先用 query 定位，不要为了读完整块而反复翻页。",
     parameters: Type.Object({
       blockId: Type.String({ minLength: 1, description: "块编号，如 b1、b1,b2 或 all。" }),
@@ -44,7 +47,13 @@ export function registerTools(pi: ExtensionAPI, state: FoldState): void {
       }
       const keywords = (params.query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
       const budget = Math.floor(RECALL_MAX_CHARS / requested.length) - 2;
-      if (budget < 200) return text("块数过多，请分批指定编号。");
+      if (budget < 200) {
+        // 轻量归档可能产生很多小块。大量块合并为一个按原始顺序分页的检索区间。
+        const ids = new Set(requested.flatMap((r) => r.entryIds));
+        const entryIds = [...byId.keys()].filter((id) => ids.has(id));
+        return text(renderBlock({ ...requested[0], blockId: "合集", topic: undefined, entryIds },
+          byId, keywords, params.offset ?? 0, RECALL_MAX_CHARS));
+      }
       return text(requested.map((r) => renderBlock(r, byId, keywords, params.offset ?? 0, budget)).join("\n\n"));
     },
   });
@@ -110,35 +119,58 @@ function renderBlock(
 export function buildStatusText(state: FoldState, ctx: ExtensionContext): string {
   const config = loadConfig();
   const usage = ctx.getContextUsage();
-  const window = usage?.contextWindow ?? 0;
-  const lines = [
+  const window = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+  const budgets = effectiveBudgets(config, window);
+  const projection = ctx.sessionManager.buildSessionProjection().entries;
+  const view = inspect(projection, state);
+  const current = computeCalibration(projection, ctx.sessionManager.getBranch());
+  const source = current === undefined ? "本地估算，等待模型回报" : "模型用量及后续消息估算";
+  const parts = measureUsage(view, state, state.pending);
+  const { records, answers, users, process, memory, summaries, indexes, interrupted } = parts;
+  const scale = state.tokenScale || current?.scale || 1;
+  const label = (value: number) => tokenLabel(Math.round(value * scale));
+  const limit = (value: number, ratio: number) => value > 0
+    ? tokenLabel(value) + "（" + ratioLabel(ratio) + "，回落至 " + tokenLabel(budgets.low(value)) + "）" : "关闭";
+  const lines: string[] = [
     usage?.tokens != null && window > 0
-      ? "上下文: " + tokenLabel(usage.tokens) + " / " + tokenLabel(window) + " (" + (usage.tokens * 100 / window).toFixed(1) + "%)"
+      ? "当前上下文（" + source + (state.pending ? "，不含待写入编辑" : "") + "）: " + tokenLabel(usage.tokens) + " / " + tokenLabel(window) + " (" + (usage.tokens * 100 / window).toFixed(1) + "%)"
       : "上下文: 未知（等待下一次模型响应）",
-    "启用折叠: " + (config.enabled ? "是" : "否"),
-    "触发阈值: " + tokenLabel(effectiveFoldAt(config, window)) + "  保留最近: " + tokenLabel(config.keepRecentTokens),
+    "启用折叠: " + (config.enabled ? "是" : "否") + "  预设: " + presetLabel(config),
+    "运行阈值: " + tokenLabel(effectiveFoldAt(config, window)) + "  过程归档: " + ARCHIVE_MODES[config.archiveMode],
+    (state.pending ? "待生效分项估算" : "投影分项估算") + "（不含系统和工具定义，回落 " + Math.round(config.lowWaterRatio * 100) + "%）",
+    "历史区: " + label(parts.history) + " / " + limit(budgets.history, config.historyRatio),
+    "  用户原话 " + label(users) + " · 最终回答 " + label(answers) + " · 摘要 " + label(summaries) + " · 归档索引 " + label(indexes),
+    "工作区: " + label(parts.work) + " / " + limit(budgets.work, config.workRatio),
+    "  工作记忆 " + label(memory) + " · 执行过程原文 " + label(process),
+    ...(interrupted > 0 ? ["  其中旧轮未收尾过程: " + label(interrupted)] : []),
+    "执行现场及受保护内容: " + label(parts.live),
+    "系统提示与工具定义: 宿主未单独计量",
+    ...(state.lastChange ? ["最近折叠: " + state.lastChange.reason + " · 消息估算 " +
+      tokenLabel(state.lastChange.before) + " → " + tokenLabel(state.lastChange.after)] : []),
+    ...(state.pending ? ["待写入后消息估算: " + label(measureUsage(view, state).total) + " → " + label(parts.total)] : []),
     "保底触发: " + (config.safetyRatio ? Math.round(config.safetyRatio * 100) + "%（实际 " +
       tokenLabel(safetyFoldAt(window, config)) + "）" : "关闭"),
     "执行方式: " + batchModeLabel(config.batchMode) + (config.batchMode === "parallel" ? "（" + config.batchConcurrency + "）" : ""),
     "折叠模型: " + foldModelsLabel(config.foldModels),
   ];
   if (state.tokenScale > 0) lines.push("估算校正系数: " + state.tokenScale.toFixed(2));
+  if (state.tokenFixed > 0) lines.push("系统及工具固定开销（校正后）: " + tokenLabel(Math.round(state.tokenFixed)));
   if (window > 0 && !canFoldWindow(config, window)) lines.push("注意：当前窗口过小，自动折叠已跳过。");
-  const records = state.pending ? recallRecords(state) : sortedRecords(state);
   if (!records.length) lines.push("尚未折叠任何内容。");
   else {
     const before = records.reduce((s, r) => s + r.tokensBefore, 0);
     const after = records.reduce((s, r) => s + r.tokensAfter, 0);
-    lines.push((state.pending ? "当前可见 " : "已折叠 ") + records.length + " 块，估算节省 " + tokenLabel(before - after));
+    lines.push((state.pending ? "含待写入 " : "已折叠 ") + records.length + " 块，原始估算节省 " + tokenLabel(before - after));
     for (const r of records) {
       const preview = r.summary.replace(/\s+/g, " ").slice(0, 40);
       const pendingTag = state.pending?.includes(r) ? " [待写入]" : "";
-      lines.push(r.blockId + pendingTag + "  覆盖 " + r.entryIds.length + " 条  " + tokenLabel(r.tokensBefore) + " → " + tokenLabel(r.tokensAfter) + "  " + preview);
+      lines.push(r.blockId + pendingTag + " " + recordLabel(r) + "  覆盖 " + r.entryIds.length + " 条  " + tokenLabel(r.tokensBefore) + " → " + tokenLabel(r.tokensAfter) + "  " + preview);
     }
   }
+  if (!state.task && !state.pending) lines.push("后台状态：空闲");
   if (state.task) lines.push("正在生成摘要…" + (state.batchTotal ? state.batchDone + "/" + state.batchTotal : ""));
   if (state.pending) lines.push("待写入：" + state.pending.map((r) => r.blockId).join("、"));
   if (state.lastError) lines.push("最近一次异常：" + state.lastError);
-  if (state.failures) lines.push("连续失败 " + state.failures + " 次" + (state.failures >= 3 ? "，已暂停自动折叠，用 /fold f 重试" : ""));
+  if (state.failures) lines.push("连续失败 " + state.failures + " 次" + (state.failures >= 3 ? "，已暂停后台摘要，用 /fold f 重试" : ""));
   return lines.join("\n");
 }
