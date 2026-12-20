@@ -23,21 +23,28 @@ export interface FoldChange {
   after: number;
 }
 
+export interface FoldModelUsage {
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+}
+
 export interface FoldState {
   records: Map<string, FoldRecord>;
   nextSeq: number;
-  lastFoldTokens: number;
-  baselinePending: boolean;
   lastChange?: FoldChange;
-  rebalanceWork: boolean;
+  /** 净节省未达门槛的历史计划，材料不变时不重复调用摘要模型。 */
+  lastSmallBudgetPlan?: string;
   tokenScale: number;
   /** 系统提示与工具定义的固定开销（校正后的 token），由两次真实用量拟合 */
   tokenFixed: number;
-  /** 上一轮运行期检查时的执行过程原文估算，用于判断单步异常增量 */
-  runningProcess: number;
   /** 控制器同时作为任务身份，旧任务不得修改新任务的状态。 */
   task?: AbortController;
   pending?: FoldRecord[];
+  summaryUsage: FoldModelUsage & { responses: number };
+  awaitingUsageAfterFold: boolean;
+  usageAfterFold?: FoldModelUsage;
   batchTotal: number;
   batchDone: number;
   failures: number;
@@ -48,15 +55,15 @@ export function createState(): FoldState {
   return {
     records: new Map(),
     nextSeq: 1,
-    lastFoldTokens: 0,
-    baselinePending: false,
     lastChange: undefined,
-    rebalanceWork: false,
+    lastSmallBudgetPlan: undefined,
     tokenScale: 0,
     tokenFixed: 0,
-    runningProcess: 0,
     task: undefined,
     pending: undefined,
+    summaryUsage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, responses: 0 },
+    awaitingUsageAfterFold: false,
+    usageAfterFold: undefined,
     batchTotal: 0,
     batchDone: 0,
     failures: 0,

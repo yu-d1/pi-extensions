@@ -60,7 +60,7 @@ export function planFold(
   const work = rest.filter((r) => r.kind === "work");
   let workTotal = (remainingProcess + work.reduce((sum, r) => sum + r.tokensAfter, 0)) * scale;
   const expired = new Set<string>();
-  if (workTotal > budgets.work || state.rebalanceWork) {
+  if (workTotal > budgets.work) {
     for (const record of work) {
       if (workTotal <= budgets.low(budgets.work)) break;
       expired.add(record.headEntryId);
@@ -72,7 +72,6 @@ export function planFold(
   const canShrink = history.length > 1 || history.some((r) => r.tokensAfter > MIN_HISTORY_BLOCK);
   const consolidate = expired.size > 0 || (historyOverflow && !candidates.turns.length && canShrink) ||
     (candidates.turns.length > 0 && history.filter((r) => !r.kind).length > 1);
-  const reason = trigger === "manual" ? "手动折叠" : trigger === "pressure" ? "运行期保护" :
-    historyOverflow ? "历史区超出预算" : "工作区记忆回落";
-  return { candidates, view, history, consolidate, historyOverflow, reason };
+  const reason = trigger === "manual" ? "手动折叠" : trigger === "pressure" ? "窗口保底保护" : "总上下文超出阈值";
+  return { candidates, view, usage, history, consolidate, historyOverflow, reason };
 }

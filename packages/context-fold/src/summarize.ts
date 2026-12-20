@@ -5,7 +5,7 @@ import {
   buildConsolidatePrompt, buildFoldPrompt, buildSplitPrompt, buildSummaryHeader,
   neutralize, parseSplitResponse, renderEntry, serializeRange,
 } from "./prompt.js";
-import type { FoldRecord } from "./state.js";
+import type { FoldModelUsage, FoldRecord } from "./state.js";
 import { estimateTokensFromSummary } from "./tokens.js";
 
 const SUMMARY_TIMEOUT_MS = 180_000;
@@ -17,6 +17,7 @@ interface RequestOptions {
   reasoning?: string;
   signal: AbortSignal;
   scale: number;
+  onUsage?: (usage: FoldModelUsage) => void;
 }
 
 function resolveCandidates(ctx: ExtensionContext, options: RequestOptions) {
@@ -86,7 +87,7 @@ export function fitBatches(
 /** 每个候选独立超时。外部取消终止整条链；超时只淘汰本次候选。 */
 async function request(
   ctx: ExtensionContext, model: Model, level: string | undefined, prompt: string,
-  parent: AbortSignal, timeout: number,
+  parent: AbortSignal, timeout: number, onUsage?: RequestOptions["onUsage"],
 ): Promise<string> {
   const controller = new AbortController();
   const cancel = () => controller.abort(parent.reason);
@@ -109,6 +110,7 @@ async function request(
         else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       }),
     ]);
+    if (result.usage.totalTokens > 0) onUsage?.(result.usage);
     signal.throwIfAborted();
     // pi 会把鉴权、网络等错误作为普通的最终消息返回，正文可能只有一部分。
     if (result.stopReason !== "stop") {
@@ -161,7 +163,7 @@ async function completeWithFallback<T>(
     }
     for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
       try {
-        const text = await request(ctx, model, level, prompt, options.signal, timeout);
+        const text = await request(ctx, model, level, prompt, options.signal, timeout, options.onUsage);
         return validate(text);
       } catch (error) {
         options.signal.throwIfAborted();

@@ -19,9 +19,8 @@ export const REASONING_OPTIONS = ["off", "minimal", "low", "medium", "high", "xh
 export const ARCHIVE_MODES = { smart: "智能", all: "全部归档", off: "关闭" } as const;
 export type ArchiveMode = keyof typeof ARCHIVE_MODES;
 
-function preset(foldAtTokens: number, workRatio: number, historyRatio: number,
-  lowWaterRatio: number, archiveMode: ArchiveMode = "smart") {
-  return { foldAtTokens, workRatio, historyRatio, lowWaterRatio, archiveMode };
+function preset(workRatio: number, historyRatio: number, lowWaterRatio: number, archiveMode: ArchiveMode = "smart") {
+  return { workRatio, historyRatio, lowWaterRatio, archiveMode };
 }
 
 /**
@@ -32,10 +31,10 @@ function preset(foldAtTokens: number, workRatio: number, historyRatio: number,
  * 工作区预算同时覆盖工作记忆和任务结束后保留的最近过程原文。
  */
 export const PRESETS = {
-  精简: preset(200_000, 0, 0.10, 0.5, "all"),
-  均衡: preset(200_000, 0.15, 0.10, 0.7),
-  深度开发: preset(200_000, 0.20, 0.15, 0.75),
-  长任务: preset(200_000, 0.25, 0.20, 0.7),
+  精简: preset(0, 0.10, 0.5, "all"),
+  均衡: preset(0.15, 0.10, 0.7),
+  深度开发: preset(0.20, 0.15, 0.75),
+  长任务: preset(0.25, 0.20, 0.7),
 };
 
 export function presetLabel(config: FoldConfig): string {
@@ -57,9 +56,7 @@ export interface FoldConfig {
   archiveMode: ArchiveMode;
   /** 保底触发比例：占用到这个占比时无条件折叠，0 表示关闭保底 */
   safetyRatio: number;
-  /** 运行期增长门槛的上限 */
-  minGrowth: number;
-  /** 运行期最小折叠量的上限 */
+  /** 常规自动折叠的最小净节省量上限 */
   minFoldTokens: number;
   /** 多批折叠时逐批串行，还是并发 */
   batchMode: BatchMode;
@@ -76,9 +73,9 @@ export interface FoldConfig {
 
 export const DEFAULT_CONFIG: FoldConfig = {
   enabled: true,
+  foldAtTokens: 150_000,
   ...PRESETS.深度开发,
   safetyRatio: 0.9,
-  minGrowth: 15_000,
   minFoldTokens: 8_000,
   batchMode: "parallel",
   batchConcurrency: 3,
@@ -216,10 +213,6 @@ export function normalizeConfig(raw: unknown): FoldConfig {
     base.safetyRatio = r.safetyRatio <= 0 ? 0 : clamp(r.safetyRatio, 0.5, 0.98);
   }
 
-  // minGrowth / minFoldTokens 允许被高级用户覆盖，但同样夹住范围
-  if (typeof r.minGrowth === "number" && Number.isFinite(r.minGrowth)) {
-    base.minGrowth = clamp(Math.floor(r.minGrowth), 1_000, 200_000);
-  }
   if (typeof r.minFoldTokens === "number" && Number.isFinite(r.minFoldTokens)) {
     base.minFoldTokens = clamp(Math.floor(r.minFoldTokens), 1_000, 100_000);
   }
@@ -278,12 +271,11 @@ export function effectiveBudgets(config: FoldConfig, window: number) {
   const low = (size: number) => Math.floor(size * config.lowWaterRatio);
   return {
     limit, work, history, low,
-    minGrowth: Math.min(config.minGrowth, Math.floor(limit * 0.075)),
     minFold: Math.min(config.minFoldTokens, Math.floor(limit * 0.04)),
   };
 }
 
-/** 两区分别触发，合计仅用于解释预算，不预测实际上下文占用。 */
+/** 两区仅用于折叠后的保留规划，合计不代表实际上下文占用。 */
 export function estimateUsage(config: FoldConfig, window: number) {
   const { limit, work, history, low } = effectiveBudgets(config, window);
   return { limit, work, history, ceiling: work + history, target: low(work) + low(history) };
@@ -318,11 +310,12 @@ export function configSummary(config: FoldConfig, window: number): string[] {
   const usage = estimateUsage(config, window);
   const lines = [
     `启用折叠: ${config.enabled ? "是" : "否"}`,
-    `运行阈值: ${tokenLabel(config.foldAtTokens)}  有效预算基准: ${tokenLabel(usage.limit)}`,
+    `总上下文折叠阈值: ${tokenLabel(config.foldAtTokens)}（当前窗口有效值 ${tokenLabel(effectiveFoldAt(config, window))}）`,
     `预设模式: ${presetLabel(config)}`,
     `工作区: ${ratioLabel(config.workRatio)} = ${tokenLabel(usage.work)}  历史区: ${ratioLabel(config.historyRatio)} = ${tokenLabel(usage.history)}`,
     budgetLabel(config, window) + "（不含执行现场和系统开销）",
-    `折叠回落: ${Math.round(config.lowWaterRatio * 100)}%  执行过程归档: ${ARCHIVE_MODES[config.archiveMode]}`,
+    `折叠回落: ${Math.round(config.lowWaterRatio * 100)}%`,
+    `执行过程归档: ${ARCHIVE_MODES[config.archiveMode]}`,
     `保底触发: ${config.safetyRatio > 0 ? `${Math.round(config.safetyRatio * 100)}%` : "关闭"}`,
     `执行方式: ${batchModeLabel(config.batchMode)}`,
   ];

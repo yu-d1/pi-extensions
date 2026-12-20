@@ -211,40 +211,43 @@ function notes(groups: Group[], chars: number): string {
  * 本地归档不等待模型。
  *
  * 运行期只压缩早期已配对的工具组，最后一组留给下一次推理；
- * 任务结束后工作区超出上限才回落；按完整工具组保留最近原文，跳过放不下的组。
+ * 达到总上下文阈值后，按工作区的回落目标保留最近原文，跳过放不下的组。
  */
 export function planArchive(
   projection: ProjectedSessionEntry[], state: FoldState, config: FoldConfig, window: number,
-  phase: "running" | "settled" | "manual", pending: FoldRecord[] = [],
+  phase: "running" | "pressure" | "settled" | "manual", pending: FoldRecord[] = [],
+  view = inspect(projection, state),
 ): { answers: SessionBoundaryDraft[]; records: FoldRecord[] } {
   const answers: SessionBoundaryDraft[] = [];
   const records: FoldRecord[] = [];
   if (!config.enabled || (phase === "settled" && config.archiveMode === "off")) return { answers, records };
-  const view = inspect(projection, state);
   const usage = measureUsage(view, state, pending);
   const excluded = usage.replaced;
   const budgets = effectiveBudgets(config, window);
   const scale = state.tokenScale || 1;
+  const settled = phase === "settled";
+  const smart = phase !== "manual" && config.archiveMode === "smart" && budgets.work > 0;
+  if (settled && (smart ? usage.work : usage.process) * scale <= budgets.work) {
+    return { answers, records };
+  }
   const planned: { active: boolean; eligible: Group[] }[] = [];
   for (const turn of view.turns) {
     if (turn.protected || excluded.has(turn.user.id)) continue;
     // 用户中途停止或插入新需求时不一定有最终回答。只保护仍有可能继续的末轮，
     // 更早的完整工具组可归档，保留用户指令及失败/中断的末条响应。
     const active = !turn.answer && !turn.superseded;
-    if (active && phase !== "running") continue;
+    if (active && phase !== "running" && phase !== "pressure") continue;
+    if (!active && config.archiveMode === "off" && phase === "running") continue;
     const answer = turn.answer?.message;
-    if (turn.answer && !excluded.has(turn.answer.id) && answer?.role === "assistant" && answer.content.some((p) => p.type === "thinking")) {
+    if (settled && turn.answer && !excluded.has(turn.answer.id) && answer?.role === "assistant" && answer.content.some((p) => p.type === "thinking")) {
       answers.push({ type: "context_edit", targetId: turn.answer.id,
         replacement: { content: answer.content.filter((p) => p.type === "text") } });
       answers.push({ type: "custom", customType: "fold-answer", data: turn.answer.id });
     }
     const eligible = (active ? turn.groups : eligibleGroups(turn))
-      .filter((group) => !group.entries.some((e) => excluded.has(e.id)));
+      .filter((group) => (!active || group.entries.length > 1) && !group.entries.some((e) => excluded.has(e.id)));
     if (eligible.length) planned.push({ active, eligible });
   }
-
-  const smart = phase === "settled" && config.archiveMode === "smart" && budgets.work > 0;
-  if (smart && usage.work * scale <= budgets.work) return { answers, records };
 
   const target = Math.floor(budgets.low(budgets.work) / scale);
   // 先试排原文，再按新记忆的实际长度扣减余量。试排不占用正式块编号。
@@ -282,8 +285,7 @@ export function planArchive(
       const record: FoldRecord = {
         blockId: "b" + (state.nextSeq + result.length), kind: summary && !closed ? "work" : "archive",
         headEntryId: ids[0], entryIds: ids, summary, tokensBefore: before, tokensAfter: 0, createdAt: Date.now(),
-        reason: phase === "manual" ? "手动归档" : active || phase === "running" ? "异常增量归档" :
-          smart ? "工作区超出预算" : "全部归档",
+        reason: phase === "manual" ? "手动归档" : "总上下文超出阈值",
       };
       record.tokensAfter = estimateTokensFromSummary(summaryContent(record)[0].text);
       if (record.tokensAfter < before) result.push(record);
@@ -292,12 +294,28 @@ export function planArchive(
   };
 
   let result = build(0);
-  if (smart) {
+  if (smart && result.length) {
     const projected = measureUsage(view, state, [...pending, ...result]);
     if (projected.work > target && projected.process > 0) {
       result = build(Math.max(0, projected.memory - usage.memory));
     }
   }
-  reserveBlockIds(state, result.length);
+  if (!result.length || ((settled || phase === "running") && result.reduce((sum, r) =>
+    sum + r.tokensBefore - r.tokensAfter, 0) * scale < budgets.minFold)) {
+    return { answers: [], records };
+  }
+  if (smart) {
+    // 同一批把挤占回落空间的旧工作记忆转入历史，不另发摘要请求；原文与块号保持不变。
+    let work = measureUsage(view, state, [...pending, ...result]).work;
+    for (const record of sortedRecords(state)) {
+      if (work <= target) break;
+      if (record.kind !== "work" || excluded.has(record.headEntryId)) continue;
+      const moved: FoldRecord = { ...record, kind: "archive", targets: [record.headEntryId], reason: "工作区超出预算" };
+      moved.tokensAfter = estimateTokensFromSummary(summaryContent(moved)[0].text);
+      result.push(moved);
+      work -= record.tokensAfter;
+    }
+  }
+  reserveBlockIds(state, result.filter((record) => record.targets === undefined).length);
   return { answers, records: result };
 }

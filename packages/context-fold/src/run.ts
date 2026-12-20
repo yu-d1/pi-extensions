@@ -1,9 +1,10 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { measureUsage } from "./archive.js";
 import { atSafetyLimit, canFoldWindow, effectiveBudgets, effectiveFoldAt, MAX_CONCURRENCY, type FoldConfig } from "./config.js";
+import { correctedContextEstimate } from "./estimate.js";
 import { fallbackBatches, normalizeBatches, toFoldRange, type BatchPlan } from "./fold.js";
 import { MIN_HISTORY_BLOCK, planFold, type Trigger } from "./plan.js";
-import { reserveBlockIds, sortedRecords, type FoldRecord, type FoldState } from "./state.js";
+import { reserveBlockIds, sortedRecords, type FoldModelUsage, type FoldRecord, type FoldState } from "./state.js";
 import { assignBlockId, fitBatches, mergeSummaries, splitCandidates, summarizeRange } from "./summarize.js";
 
 export const MAX_FAILURES = 3;
@@ -26,16 +27,31 @@ export function startSummarize(
   if (!canFoldWindow(config, window)) return false;
   const budgets = effectiveBudgets(config, window);
   const projection = ctx.sessionManager.buildSessionProjection().entries;
-  const { candidates, view, history, consolidate, historyOverflow, reason } = planFold(projection, state, budgets, trigger);
+  const { candidates, view, usage, history, consolidate, historyOverflow, reason } = planFold(projection, state, budgets, trigger);
   const { visible } = view;
-  state.rebalanceWork = false;
   if (!candidates.turns.length && !consolidate) return false;
+  const scale = state.tokenScale || 1;
+  let budgetPlan: string | undefined;
+  if (trigger === "budget") {
+    const raw = candidates.totalTokens + history.reduce((sum, record) => sum + record.tokensAfter, 0);
+    if ((raw - MIN_HISTORY_BLOCK) * scale < budgets.minFold) return false;
+    budgetPlan = JSON.stringify([budgets.history, budgets.low(budgets.history), budgets.minFold,
+      candidates.turns.map((turn) => turn.entryIds), history.map((record) => record.blockId)]);
+    if (budgetPlan === state.lastSmallBudgetPlan) return false;
+  }
 
   const task = new AbortController();
   state.task = task;
   const signal = task.signal;
   const active = () => state.task === task && !signal.aborted;
-  const options = { config, signal, reasoning, scale: state.tokenScale || 1 };
+  const tally = state.summaryUsage;
+  const options = { config, signal, reasoning, scale, onUsage: (usage: FoldModelUsage) => {
+    tally.responses++;
+    tally.input += usage.input;
+    tally.cacheRead += usage.cacheRead;
+    tally.cacheWrite += usage.cacheWrite;
+    tally.output += usage.output;
+  } };
   const branch = ctx.sessionManager.getBranch();
   const positions = new Map(branch.map((entry, i) => [entry.id, i]));
   const old = new Map(sortedRecords(state).map((r) => [r.headEntryId, r]));
@@ -49,8 +65,8 @@ export function startSummarize(
     try {
       let batches: BatchPlan[] = [];
       if (candidates.turns.length) {
-        let plans = fallbackBatches(candidates, 3);
-        if (candidates.turns.length > 1) {
+        let plans = fallbackBatches(candidates, trigger === "budget" ? 1 : 3);
+        if (trigger !== "budget" && candidates.turns.length > 1) {
           try {
             plans = normalizeBatches(candidates, await splitCandidates(ctx, { ...options, candidates }));
           } catch {
@@ -108,16 +124,17 @@ export function startSummarize(
       }
       // 按成功批次重新投影。未成功的问答仍在原处，不能给合并摘要重复分配它们的空间。
       const projected = measureUsage(view, state, records);
-      const promoted = history.reduce((sum, r) => sum + (r.kind === "work" ? r.tokensAfter : 0), 0);
-      const total = projected.history + promoted;
+      const promoted = history.filter((r) => r.kind === "work");
+      const total = projected.history + promoted.reduce((sum, r) => sum + r.tokensAfter, 0);
       const high = Math.floor(budgets.history / options.scale);
       const low = Math.floor(budgets.low(budgets.history) / options.scale);
       const complete = records.length === batches.length;
       const retained = projected.users + projected.answers;
       const target = low - retained >= MIN_HISTORY_BLOCK ? low : high;
       const overflow = total > high || (historyOverflow && total > target);
-      // 部分失败不因未处理的原文过大而截短已成功的摘要。
-      const merge = !complete ? [] : overflow ? [...history, ...records] : consolidate ? [...history] : [];
+      // 普通历史整理已回落时不再额外发合并请求；部分失败也不截短成功批次。
+      const merge = !complete ? [] : overflow ? [...history, ...records] :
+        consolidate && trigger !== "budget" ? [...history] : promoted;
       if (merge.length) {
         state.batchTotal = batches.length + 1;
         onChange();
@@ -149,7 +166,15 @@ export function startSummarize(
         }
         state.batchDone++;
       }
+      if (records.length && budgetPlan) {
+        const after = measureUsage(view, state, records);
+        if ((usage.total - after.total) * scale < budgets.minFold) {
+          if (!errors.length) state.lastSmallBudgetPlan = budgetPlan;
+          records.length = 0;
+        }
+      }
       if (records.length) {
+        state.lastSmallBudgetPlan = undefined;
         const ids = reserveBlockIds(state, records.length);
         state.pending = records.map((record, i) => assignBlockId({ ...record, reason }, ids[i]));
       }
@@ -170,11 +195,15 @@ export function startSummarize(
   return true;
 }
 
-export function underPressure(ctx: ExtensionContext, state: FoldState, config: FoldConfig): boolean {
+/** 所有常规自动折叠都由总上下文触发，分区只决定折哪些内容。 */
+export function automaticTrigger(ctx: ExtensionContext, state: FoldState, config: FoldConfig): Exclude<Trigger, "manual"> | undefined {
+  if (!config.enabled) return;
   const usage = ctx.getContextUsage();
-  if (!config.enabled || usage?.tokens == null || usage.contextWindow <= 0 || !canFoldWindow(config, usage.contextWindow)) return false;
-  if (atSafetyLimit(usage.tokens, usage.contextWindow, config)) return true;
-  const budgets = effectiveBudgets(config, usage.contextWindow);
-  return usage.tokens >= effectiveFoldAt(config, usage.contextWindow) &&
-    usage.tokens - state.lastFoldTokens >= budgets.minGrowth;
+  const window = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+  if (window <= 0 || !canFoldWindow(config, window)) return;
+  const corrected = correctedContextEstimate(ctx, { scale: state.tokenScale || 1, fixed: state.tokenFixed }, window);
+  const tokens = corrected?.tokens ?? usage?.tokens;
+  if (tokens == null) return;
+  if (atSafetyLimit(tokens, window, config)) return "pressure";
+  if (tokens > effectiveFoldAt(config, window)) return "budget";
 }

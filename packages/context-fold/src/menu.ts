@@ -4,10 +4,8 @@ import {
   batchModeLabel, budgetLabel,
   DEFAULT_CONFIG,
   configSummary,
-  estimateUsage,
   foldModelsLabel,
   loadConfig,
-  MAX_BUDGET_RATIO,
   MAX_CONCURRENCY,
   ratioLabel,
   REASONING_OPTIONS,
@@ -24,25 +22,11 @@ const MENU_STATUS = "状态";
 const MENU_SETTINGS = "设置";
 const MENU_DONE = "完成";
 
-const FOLD_AT_CHOICES = ["100K", "200K", "400K", "自定义输入"];
+const FOLD_AT_CHOICES = ["100K", "150K", "200K", "400K", "自定义输入"];
 function modelWindow(ctx: ExtensionContext): number {
   return ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
 }
 
-const RATIO_BUDGETS = [
-  { key: "workRatio", title: "工作区保留", values: [0, 0.05, 0.1, 0.15, 0.2, 0.25], max: 0.4 },
-  { key: "historyRatio", title: "历史区预算", values: [0.02, 0.05, 0.1, 0.15, 0.2], max: 0.3 },
-] as const;
-
-function budgetChoices(config: FoldConfig, key: "workRatio" | "historyRatio", values: readonly number[], window: number): string[] {
-  return values.map((ratio) => {
-    const next = { ...config, [key]: ratio };
-    const usage = estimateUsage(next, window);
-    const tokens = key === "workRatio" ? usage.work : usage.history;
-    const head = ratio <= 0 ? "关闭" : ratioLabel(ratio) + " → " + tokenLabel(tokens);
-    return head + " · " + budgetLabel(next, window);
-  });
-}
 const SAFETY_CHOICES = ["关闭", "80%", "90%", "95%", "自定义输入"];
 const BATCH_MODE_CHOICES = ["逐步", "并发"];
 const CONCURRENCY_CHOICES = [...CONCURRENCY_OPTIONS.map(String), "自定义输入"];
@@ -205,9 +189,7 @@ async function editSettings(ctx: ExtensionContext): Promise<void> {
     const options = [
       `启用折叠（当前: ${next.enabled ? "是" : "否"}）`,
       `预设模式（当前: ${presetLabel(next)}）`,
-      `运行阈值（当前: ${tokenLabel(next.foldAtTokens)}）`,
-      ...RATIO_BUDGETS.map(({ key, title }) =>
-        title + "（当前: " + ratioLabel(next[key]) + " = " + tokenLabel(estimateUsage(next, window)[key === "workRatio" ? "work" : "history"]) + "）"),
+      `总上下文折叠阈值（当前: ${tokenLabel(next.foldAtTokens)}）`,
       `折叠回落比例（当前: ${Math.round(next.lowWaterRatio * 100)}%）`,
       `执行过程归档（当前: ${ARCHIVE_MODES[next.archiveMode]}）`,
       `保底触发（当前: ${next.safetyRatio > 0 ? `${Math.round(next.safetyRatio * 100)}%` : "关闭"}）`,
@@ -249,8 +231,8 @@ async function editSettings(ctx: ExtensionContext): Promise<void> {
     } else if (choice.startsWith("折叠模型")) {
       const edited = await editFoldModels(ctx, next.foldModels);
       if (edited !== undefined) next.foldModels = edited;
-    } else if (choice.startsWith("运行阈值")) {
-      const pick = await ctx.ui.select("运行期间整体上下文达到多少 token 时触发保护", FOLD_AT_CHOICES);
+    } else if (choice.startsWith("总上下文折叠阈值")) {
+      const pick = await ctx.ui.select("总上下文超过多少 token 才自动折叠", FOLD_AT_CHOICES);
       if (pick === undefined) continue;
       if (pick === "自定义输入") {
         const input = await ctx.ui.input("token 数（20000-2000000）", String(next.foldAtTokens));
@@ -286,63 +268,24 @@ async function editSettings(ctx: ExtensionContext): Promise<void> {
       const labels = names.map((name) => {
         const p = PRESETS[name];
         const config = { ...next, ...p };
-        return name + "  " + [tokenLabel(p.foldAtTokens), ratioLabel(p.workRatio), ratioLabel(p.historyRatio)].join(" / ")
+        return name + "  " + [ratioLabel(p.workRatio), ratioLabel(p.historyRatio)].join(" / ")
           + "  " + Math.round(p.lowWaterRatio * 100) + "%  " + ARCHIVE_MODES[p.archiveMode]
           + "  " + budgetLabel(config, window);
       });
-      const pick = await ctx.ui.select("阈值 / 工作区 / 历史区 · 回落 · 归档 · 当前窗口预算", labels);
+      const pick = await ctx.ui.select("工作区 / 历史区 · 回落 · 归档（不改变总上下文阈值）", labels);
       if (pick) Object.assign(next, PRESETS[names[labels.indexOf(pick)]]);
     } else if (choice.startsWith("执行过程归档")) {
-      const pick = await ctx.ui.select("任务结束时如何处理执行过程", Object.values(ARCHIVE_MODES));
+      const pick = await ctx.ui.select("触发归档时如何处理已结束的执行过程", Object.values(ARCHIVE_MODES));
       const mode = (Object.keys(ARCHIVE_MODES) as (keyof typeof ARCHIVE_MODES)[]).find((k) => ARCHIVE_MODES[k] === pick);
       if (mode) next.archiveMode = mode;
     } else if (choice.startsWith("折叠回落比例")) {
-      const pick = await ctx.ui.select("超出预算后保留的比例", ["50%", "60%", "70%", "75%", "80%", "自定义输入"]);
+      const pick = await ctx.ui.select("触发折叠后按预算保留的比例", ["50%", "60%", "70%", "75%", "80%", "自定义输入"]);
       if (!pick) continue;
       const input = pick === "自定义输入" ? await ctx.ui.input("百分比（10-95）", String(Math.round(next.lowWaterRatio * 100))) : pick;
       if (input === undefined) continue;
       const percent = Number(input.replace("%", "").trim());
       if (Number.isFinite(percent) && percent >= 10 && percent <= 95) next.lowWaterRatio = percent / 100;
       else ctx.ui.notify("请输入 10 到 95 之间的数字", "error");
-    } else {
-      const budget = RATIO_BUDGETS.find(({ title }) => choice.startsWith(title));
-      if (!budget) continue;
-      const labels = [...budgetChoices(next, budget.key, budget.values, window), "自定义输入"];
-      const pick = await ctx.ui.select(budget.title + "（有效基准 " + tokenLabel(estimateUsage(next, window).limit) + "）", labels);
-      if (!pick) continue;
-      let ratio: number;
-      if (pick === "自定义输入") {
-        const input = await ctx.ui.input(
-          "保留比例（0-" + Math.round(budget.max * 100) + "，占触发阈值的百分比）",
-          String(Math.round(next[budget.key] * 100)),
-        );
-        if (input === undefined) continue;
-        const percent = Number(input.replace("%", "").trim());
-        if (!Number.isFinite(percent) || percent < 0 || percent > budget.max * 100) {
-          ctx.ui.notify("请输入 0 到 " + Math.round(budget.max * 100) + " 之间的数字", "error");
-          continue;
-        }
-        ratio = Number((percent / 100).toFixed(4));
-      } else {
-        const index = labels.indexOf(pick);
-        if (index < 0) continue;
-        ratio = budget.values[index];
-      }
-      // 两项合计不能超过阈值的一半，否则折完只剩一半空间
-      const other = budget.key === "workRatio" ? next.historyRatio : next.workRatio;
-      if (ratio + other > MAX_BUDGET_RATIO) {
-        ctx.ui.notify(
-          "两项比例合计不能超过 " + Math.round(MAX_BUDGET_RATIO * 100) + "%（当前另一半为 " + ratioLabel(other) + "）",
-          "error",
-        );
-        continue;
-      }
-      next[budget.key] = ratio;
-      ctx.ui.notify(
-        budget.title + " 已设为 " + ratioLabel(next[budget.key]) +
-        "\n" + budgetLabel(next, window),
-        "info",
-      );
     }
   }
 

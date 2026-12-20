@@ -3,9 +3,10 @@ import { Type } from "typebox";
 import { ARCHIVE_MODES, batchModeLabel, canFoldWindow, effectiveBudgets, effectiveFoldAt, foldModelsLabel,
   loadConfig, presetLabel, ratioLabel, safetyFoldAt, tokenLabel } from "./config.js";
 import { inspect, measureUsage } from "./archive.js";
+import { correctedContextEstimate } from "./estimate.js";
 import { renderEntry } from "./prompt.js";
 import { computeCalibration } from "./tokens.js";
-import { recallRecords, recordLabel, sortedRecords, type FoldRecord, type FoldState } from "./state.js";
+import { recallRecords, recordLabel, sortedRecords, type FoldModelUsage, type FoldRecord, type FoldState } from "./state.js";
 
 const RECALL_MAX_CHARS = 30_000;
 
@@ -124,19 +125,22 @@ export function buildStatusText(state: FoldState, ctx: ExtensionContext): string
   const projection = ctx.sessionManager.buildSessionProjection().entries;
   const view = inspect(projection, state);
   const current = computeCalibration(projection, ctx.sessionManager.getBranch());
-  const source = current === undefined ? "本地估算，等待模型回报" : "模型用量及后续消息估算";
+  const corrected = correctedContextEstimate(ctx, { scale: state.tokenScale || 1, fixed: state.tokenFixed }, window);
+  const tokens = corrected?.tokens ?? usage?.tokens;
+  const source = corrected ? "折叠后校正估算" : current ? "模型用量及后续消息估算" : "本地估算，等待模型回报";
   const parts = measureUsage(view, state, state.pending);
   const { records, answers, users, process, memory, summaries, indexes, interrupted } = parts;
   const scale = state.tokenScale || current?.scale || 1;
   const label = (value: number) => tokenLabel(Math.round(value * scale));
-  const limit = (value: number, ratio: number) => value > 0
-    ? tokenLabel(value) + "（" + ratioLabel(ratio) + "，回落至 " + tokenLabel(budgets.low(value)) + "）" : "关闭";
+  const limit = (value: number, ratio: number) => tokenLabel(value) + "（" +
+    (ratio > 0 ? ratioLabel(ratio) + "，回落目标 " + tokenLabel(budgets.low(value)) : "关闭") + "）";
   const lines: string[] = [
-    usage?.tokens != null && window > 0
-      ? "当前上下文（" + source + (state.pending ? "，不含待写入编辑" : "") + "）: " + tokenLabel(usage.tokens) + " / " + tokenLabel(window) + " (" + (usage.tokens * 100 / window).toFixed(1) + "%)"
+    tokens != null && window > 0
+      ? "当前上下文（" + source + (state.pending ? "，不含待写入编辑" : "") + "）: " + tokenLabel(tokens) + " / " + tokenLabel(window) + " (" + (tokens * 100 / window).toFixed(1) + "%)"
       : "上下文: 未知（等待下一次模型响应）",
     "启用折叠: " + (config.enabled ? "是" : "否") + "  预设: " + presetLabel(config),
-    "运行阈值: " + tokenLabel(effectiveFoldAt(config, window)) + "  过程归档: " + ARCHIVE_MODES[config.archiveMode],
+    "总上下文折叠阈值: " + tokenLabel(effectiveFoldAt(config, window)) + "  过程归档: " + ARCHIVE_MODES[config.archiveMode],
+    "常规自动折叠最小净节省: " + tokenLabel(budgets.minFold),
     (state.pending ? "待生效分项估算" : "投影分项估算") + "（不含系统和工具定义，回落 " + Math.round(config.lowWaterRatio * 100) + "%）",
     "历史区: " + label(parts.history) + " / " + limit(budgets.history, config.historyRatio),
     "  用户原话 " + label(users) + " · 最终回答 " + label(answers) + " · 摘要 " + label(summaries) + " · 归档索引 " + label(indexes),
@@ -153,6 +157,12 @@ export function buildStatusText(state: FoldState, ctx: ExtensionContext): string
     "执行方式: " + batchModeLabel(config.batchMode) + (config.batchMode === "parallel" ? "（" + config.batchConcurrency + "）" : ""),
     "折叠模型: " + foldModelsLabel(config.foldModels),
   ];
+  const reported = ({ input, cacheRead, cacheWrite, output }: FoldModelUsage) =>
+    "输入 " + tokenLabel(input) + " · 缓存读取 " + tokenLabel(cacheRead) + " · 缓存写入 " + tokenLabel(cacheWrite) +
+    " · 输出 " + tokenLabel(output);
+  if (state.summaryUsage.responses > 0) lines.push("本次加载以来摘要用量（" + state.summaryUsage.responses + " 次响应）: " + reported(state.summaryUsage));
+  if (state.awaitingUsageAfterFold) lines.push("折叠后首个模型请求: 等待用量回报");
+  else if (state.usageAfterFold) lines.push("折叠后首个模型请求: " + reported(state.usageAfterFold));
   if (state.tokenScale > 0) lines.push("估算校正系数: " + state.tokenScale.toFixed(2));
   if (state.tokenFixed > 0) lines.push("系统及工具固定开销（校正后）: " + tokenLabel(Math.round(state.tokenFixed)));
   if (window > 0 && !canFoldWindow(config, window)) lines.push("注意：当前窗口过小，自动折叠已跳过。");

@@ -2,12 +2,12 @@ import { isDeepStrictEqual } from "node:util";
 import type {
   AgentBeforeSettleEvent, ExtensionAPI, ExtensionContext, ProjectedSessionEntry, SessionEntry, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { canFoldWindow, effectiveBudgets, loadConfig, type FoldConfig } from "./src/config.js";
+import { canFoldWindow, loadConfig, type FoldConfig } from "./src/config.js";
 import { inspect, measureUsage, planArchive } from "./src/archive.js";
 import { correctedContextEstimate, publishContextEstimate } from "./src/estimate.js";
 import { buildDrafts, summaryContent } from "./src/fold.js";
 import { registerMenu } from "./src/menu.js";
-import { MAX_FAILURES, startSummarize, underPressure } from "./src/run.js";
+import { automaticTrigger, MAX_FAILURES, startSummarize } from "./src/run.js";
 import {
   cancelWork, createState, recallRecords, rebuildFromBranch, resetState, sortedRecords, type FoldState,
 } from "./src/state.js";
@@ -69,8 +69,6 @@ export default function contextFold(pi: ExtensionAPI): void {
       state.tokenScale = calibration.scale;
       state.tokenFixed = calibration.fixed;
     }
-    // 已有折叠记录的会话恢复时同步基线，避免一发消息立刻误触重复折叠。
-    if (state.records.size) state.lastFoldTokens = ctx.getContextUsage()?.tokens ?? 0;
     updateStatus(ctx, state);
   }
 
@@ -98,13 +96,12 @@ export default function contextFold(pi: ExtensionAPI): void {
     updateStatus(ctx, state);
   });
 
-  // 命令和请求前共用同一份归档计划。不能因已有待写入摘要就跳过未覆盖的工具过程。
-  const stageArchives = (ctx: ExtensionContext, config: FoldConfig, manual: boolean): boolean => {
-    if (!config.enabled || state.task || (!manual && config.archiveMode === "off")) return false;
+  const stageManualArchive = (ctx: ExtensionContext, config: FoldConfig): boolean => {
+    if (!config.enabled || state.task) return false;
     const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
     if (!canFoldWindow(config, window)) return false;
     const { records } = planArchive(ctx.sessionManager.buildSessionProjection().entries, state, config,
-      window, manual ? "manual" : "settled", state.pending);
+      window, "manual", state.pending);
     if (!records.length) return false;
     state.pending = [...(state.pending ?? []), ...records];
     updateStatus(ctx, state);
@@ -120,9 +117,10 @@ export default function contextFold(pi: ExtensionAPI): void {
     }
     refresh(ctx, ctx.sessionManager.getBranch());
     // 优先释放过程，不要为腾出工具输出占用的空间而折掉唯一的最终答复。
-    if (manual && stageArchives(ctx, config, true)) return true;
+    if (manual && stageManualArchive(ctx, config)) return true;
     if (!manual && state.failures >= MAX_FAILURES) return false;
-    const reason = manual ? "manual" : underPressure(ctx, state, config) ? "pressure" : "budget";
+    const reason = manual ? "manual" : automaticTrigger(ctx, state, config);
+    if (!reason) return false;
     const started = startSummarize(ctx, state, config, () => updateStatus(ctx, state), reason, pi.getThinkingLevel());
     updateStatus(ctx, state);
     return started;
@@ -131,7 +129,6 @@ export default function contextFold(pi: ExtensionAPI): void {
   // 空闲期间只能生成摘要，不能追加 context_edit。先让下一次请求使用同一份草稿，
   // 再在第一个可写边界持久化。其他扩展已改变历史前缀时不猜测消息对应关系。
   pi.on("context", (event, ctx) => {
-    if (state.baselinePending) refresh(ctx, ctx.sessionManager.getBranch());
     if (!state.pending) return;
     if (!loadConfig().enabled) {
       cancelWork(state);
@@ -174,6 +171,13 @@ export default function contextFold(pi: ExtensionAPI): void {
 
   const commit = (event: AgentBeforeSettleEvent | TurnEndEvent, ctx: ExtensionContext) => {
     const config = loadConfig();
+    if (event.type === "turn_end" && state.awaitingUsageAfterFold && event.message.role === "assistant") {
+      const { input, cacheRead, cacheWrite, output, totalTokens } = event.message.usage;
+      if (totalTokens > 0) {
+        state.usageAfterFold = { input, cacheRead, cacheWrite, output };
+        state.awaitingUsageAfterFold = false;
+      }
+    }
     if (!config.enabled || event.entries.some((e) => e.type === "compaction" || e.type === "context_edit")) {
       cancelWork(state);
       updateStatus(ctx, state);
@@ -185,36 +189,23 @@ export default function contextFold(pi: ExtensionAPI): void {
     const applied = drafts.length ? [...(state.pending ?? [])] : [];
     state.pending = undefined;
     const settled = event.type === "agent_before_settle";
-    const pressure = !settled && underPressure(ctx, state, config);
-    const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
     const toolUseEnd = !settled && event.message.role === "assistant" && event.message.stopReason === "toolUse";
-    const foldable = canFoldWindow(config, window);
-    // 运行期只在单步增量异常大时提前归档；正常的小步增长留给任务结束统一处理。
-    let anomaly = false;
-    if (toolUseEnd && event.outcome === "completed" && foldable && config.archiveMode !== "off" &&
-        !state.task && !applied.length) {
-      const budgets = effectiveBudgets(config, window);
-      const scale = state.tokenScale || 1;
-      const usage = measureUsage(inspect(projection, state), state);
-      const growth = Math.max(0, usage.process - state.runningProcess) * scale;
-      anomaly = budgets.work > 0 && usage.work * scale > budgets.work && growth >= budgets.minFold;
-      if (!anomaly) state.runningProcess = usage.process;
-    }
-    const ready = settled ? !event.continue && !event.context.pendingMessages.length :
-      toolUseEnd && (pressure || anomaly);
-    if (ready && event.outcome === "completed" && foldable) {
-      // 先采样再改写；改写后本轮 usage 不能再用于校准。
-      // 请求可能已经使用预览，不可再拿缩短后的用量校正未编辑的投影。
-      if (!applied.length) calibrate(ctx);
-      const archive = planArchive(projection, state, config, window, settled ? "settled" : "running", applied);
-      applied.push(...archive.records);
-      drafts.push(...archive.answers, ...buildDrafts(archive.records));
-      if (settled || archive.records.length) {
-        state.runningProcess = settled ? 0 : measureUsage(inspect(projection, state), state, applied).process;
-      }
+    const completed = event.outcome === "completed" && !event.context.pendingMessages.length;
+    const ready = completed && (settled ? !event.continue : toolUseEnd);
+    // 有可写入的摘要时先写入，避免按未折叠的总量再启动一次归档。
+    const automatic = ready && !drafts.length && automaticTrigger(ctx, state, config);
+    if (automatic && (!state.task || automatic === "pressure")) {
+      calibrate(ctx);
+      const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+      const phase = settled ? "settled" : automatic === "pressure" ? "pressure" : "running";
+      const reason = automatic === "pressure" ? "窗口保底保护" : "总上下文超出阈值";
+      const archive = planArchive(projection, state, config, window, phase);
+      const records = archive.records.map((record) => ({ ...record, reason }));
+      applied.push(...records);
+      drafts.push(...archive.answers, ...buildDrafts(records));
     }
     if (!drafts.length) {
-      if (pressure && ready && event.outcome === "completed") trigger(ctx);
+      if (!settled && automatic) trigger(ctx);
       return;
     }
     if (applied.length) {
@@ -228,14 +219,11 @@ export default function contextFold(pi: ExtensionAPI): void {
       drafts.push({ type: "custom", customType: "fold-stats", data: {
         reason, before: Math.round(before.total * scale), after: Math.round(after.total * scale),
       } });
-      // 新摘录仍可能挤占原文的回落空间，在后续摘要计划中只迁移必要的旧记忆。
-      const budgets = effectiveBudgets(config, window);
-      state.rebalanceWork = config.archiveMode === "smart" && before.work * scale > budgets.work &&
-        after.work * scale > budgets.low(budgets.work);
     }
     // 后台任务基于旧投影，不能在本次改写之后覆盖新内容。
     cancelWork(state);
-    state.baselinePending = true;
+    state.awaitingUsageAfterFold = true;
+    state.usageAfterFold = undefined;
     updateStatus(ctx, state);
     return { entries: [...event.entries, ...drafts] };
   };
@@ -244,17 +232,12 @@ export default function contextFold(pi: ExtensionAPI): void {
 
   pi.on("agent_settled", (event, ctx) => {
     refresh(ctx, ctx.sessionManager.getBranch());
-    if (state.baselinePending) {
-      state.lastFoldTokens = ctx.getContextUsage()?.tokens ?? 0;
-      state.baselinePending = false;
-    }
+    // 本地归档后仍超过总阈值，才尝试后台摘要。
     if (!event.aborted) trigger(ctx);
   });
 
   pi.on("before_agent_start", (event, ctx) => {
     refresh(ctx, ctx.sessionManager.getBranch());
-    stageArchives(ctx, loadConfig(), false);
-    trigger(ctx);
     const lines: string[] = [];
     const activeBlocks = state.pending && pendingEdits(state, ctx.sessionManager.buildSessionProjection().entries)
       ? recallRecords(state)

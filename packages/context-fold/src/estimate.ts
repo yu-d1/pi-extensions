@@ -58,8 +58,8 @@ function isUsageSample(message: { role: string; stopReason?: string; usage?: {
 export function correctedContextEstimate(
   ctx: ExtensionContext,
   calibration: FoldCalibration,
+  window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0,
 ): SharedContextEstimate | undefined {
-  const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
   if (window <= 0) return undefined;
   const branch = ctx.sessionManager.getBranch();
   let lastEdit = -1;
