@@ -9,10 +9,13 @@ type Entry = SessionMessageEntry;
 interface Group {
   entries: Entry[];
   tokens: number;
+  /** 异常消息两侧的工具组不能合成同一块。 */
+  segment: number;
 }
 
 export interface Turn {
   user: Entry;
+  /** 仅当此前的工具调用全部配对时，才把末条回复视为可折叠的最终回答。 */
   answer?: Entry;
   /** 后面已有用户消息（包括被历史摘要替换的用户消息），不再是当前执行现场。 */
   superseded: boolean;
@@ -47,6 +50,7 @@ export function inspect(projection: ProjectedSessionEntry[], state: FoldState) {
   }
   const turns: Turn[] = [];
   const visible: Entry[] = [];
+  const discarded = new Set<string>();
   let turn: Turn | undefined;
   let process: Entry[] = [];
 
@@ -55,34 +59,48 @@ export function inspect(projection: ProjectedSessionEntry[], state: FoldState) {
     turn.superseded = superseded;
     const last = process[process.length - 1];
     const m = last?.message;
-    if (m?.role === "assistant" && m.stopReason === "stop" &&
-        !m.content.some((p) => p.type === "toolCall") && body(last).trim()) {
-      turn.answer = process.pop();
-      turn.answerTokens = estimateTokensFromSummary(body(last));
-    }
-    // 一次并发调用的所有结果必须齐全且唯一。残缺轮次连同用户指令一起保护。
+    const answer = m?.role === "assistant" && m.stopReason === "stop" &&
+      !m.content.some((p) => p.type === "toolCall") && body(last).trim() ? process.pop() : undefined;
+
+    // 只能丢弃已有后续用户消息的旧轮。不能删除还在等结果或被其他扩展改写的消息。
+    const discardGroup = (start: number, end: number) => {
+      if (!superseded || turn?.protected) return;
+      for (let j = start; j < end; j++) discarded.add(process[j].id);
+    };
+    let segment = 0;
     for (let i = 0; i < process.length;) {
-      const first = process[i++];
-      if (first.message.role !== "assistant") {
-        turn.protected = true;
-        break;
+      const start = i;
+      const first = process[i++].message;
+      if (first.role !== "assistant") {
+        discardGroup(start, i);
+        segment++;
+        continue;
       }
-      const calls = first.message.content.flatMap((p) => p.type === "toolCall" ? [p.id] : []);
+      const calls = first.content.flatMap((p) => p.type === "toolCall" ? [p.id] : []);
       const pending = new Set(calls);
-      const entries = [first];
       while (pending.size && i < process.length) {
-        const result = process[i++];
-        if (result.message.role !== "toolResult" || !pending.delete(result.message.toolCallId)) {
-          turn.protected = true;
-          break;
-        }
-        entries.push(result);
+        const result = process[i].message;
+        if (result.role !== "toolResult" || !pending.delete(result.toolCallId)) break;
+        i++;
       }
-      if (pending.size || calls.length !== entries.length - 1) {
-        turn.protected = true;
-        break;
+      // 不跨助手消息寻找结果。下一条独立调用仍可作为新段的开始。
+      // 同一并发组内编号必须唯一。不同组可能复用编号，不能因此删除配对完整的组。
+      const next = process[i]?.message;
+      if (pending.size || calls.length !== i - start - 1 ||
+          (next?.role === "toolResult" && calls.includes(next.toolCallId))) {
+        discardGroup(start, i);
+        segment++;
+        continue;
       }
-      turn.groups.push({ entries, tokens: entries.reduce((sum, e) => sum + size(e), 0) });
+      const entries = process.slice(start, i);
+      turn.groups.push({ entries, segment, tokens: entries.reduce((sum, e) => sum + size(e), 0) });
+    }
+    if (segment > 0) {
+      // 当前轮仍可能收到结果。旧轮只清理异常工具组，不将用户指令和尾部回复一并折叠。
+      if (!superseded) turn.protected = true;
+    } else if (answer) {
+      turn.answer = answer;
+      turn.answerTokens = estimateTokensFromSummary(body(answer));
     }
     process = [];
   }
@@ -109,7 +127,7 @@ export function inspect(projection: ProjectedSessionEntry[], state: FoldState) {
     if (turn && edited.has(entry.id) && !answers.has(entry.id)) turn.protected = true;
   }
   finish(false);
-  return { turns, visible };
+  return { turns, visible, discarded };
 }
 
 export type View = ReturnType<typeof inspect>;
@@ -120,8 +138,12 @@ function eligibleGroups(turn: Turn): Group[] {
 }
 
 /** 统一按当前可见投影计量。返回未校正的估算，比较预算时只乘一次系数。 */
-export function measureUsage(view: View, state: FoldState, pending: FoldRecord[] = [], stripped = new Set<string>()) {
+export function measureUsage(
+  view: View, state: FoldState, pending: FoldRecord[] = [], stripped = new Set<string>(),
+  discarded?: ReadonlySet<string>,
+) {
   const replaced = new Set(pending.flatMap((r) => r.targets ?? r.entryIds));
+  if (discarded) for (const id of discarded) replaced.add(id);
   const records = [...sortedRecords(state).filter((r) => !replaced.has(r.headEntryId)), ...pending];
   const heads = new Set(records.map((r) => r.headEntryId));
   let memory = 0, summaries = 0, indexes = 0;
@@ -246,7 +268,12 @@ export function planArchive(
     }
     const eligible = (active ? turn.groups : eligibleGroups(turn))
       .filter((group) => (!active || group.entries.length > 1) && !group.entries.some((e) => excluded.has(e.id)));
-    if (eligible.length) planned.push({ active, eligible });
+    for (let start = 0; start < eligible.length;) {
+      let end = start + 1;
+      while (end < eligible.length && eligible[end].segment === eligible[start].segment) end++;
+      planned.push({ active, eligible: eligible.slice(start, end) });
+      start = end;
+    }
   }
 
   const target = Math.floor(budgets.low(budgets.work) / scale);
@@ -300,11 +327,29 @@ export function planArchive(
       result = build(Math.max(0, projected.memory - usage.memory));
     }
   }
-  if (!result.length || ((settled || phase === "running") && result.reduce((sum, r) =>
-    sum + r.tokensBefore - r.tokensAfter, 0) * scale < budgets.minFold)) {
+  if (!result.length) return { answers: [], records };
+  const limitMemory = smart || phase === "manual";
+  if (limitMemory) {
+    // 先扣除必须保留的原文，所有新块从近到远共享剩余空间。放不下的只留可召回索引。
+    const projected = measureUsage(view, state, [...pending, ...result]);
+    let available = Math.max(0, target - projected.process);
+    for (let i = result.length - 1; i >= 0; i--) {
+      const record = result[i];
+      if (record.kind !== "work") continue;
+      if (record.tokensAfter <= available) {
+        available -= record.tokensAfter;
+      } else {
+        record.kind = "archive";
+        record.summary = "";
+        record.tokensAfter = estimateTokensFromSummary(summaryContent(record)[0].text);
+      }
+    }
+  }
+  if ((settled || phase === "running") && result.reduce((sum, r) =>
+    sum + r.tokensBefore - r.tokensAfter, 0) * scale < budgets.minFold) {
     return { answers: [], records };
   }
-  if (smart) {
+  if (limitMemory) {
     // 同一批把挤占回落空间的旧工作记忆转入历史，不另发摘要请求；原文与块号保持不变。
     let work = measureUsage(view, state, [...pending, ...result]).work;
     for (const record of sortedRecords(state)) {

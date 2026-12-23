@@ -42,7 +42,15 @@ function measure(text: string, scale: number): number {
   return Math.ceil(estimateTokensFromSummary(text) * scale);
 }
 
-/** 在主题边界内按最小可用窗口再次划分。单轮不拆，交给能容纳它的候选模型。 */
+function rangePrompt(branch: SessionEntry[], range: FoldRange, topic: string): string {
+  const serialized = serializeRange(branch, range.entryIds);
+  if (!serialized.trim()) throw new Error("区间没有可摘要的文本");
+  return buildFoldPrompt({
+    serialized, messageCount: range.entryIds.length, tokensInRange: range.tokensBefore, focus: topic,
+  });
+}
+
+/** 按最小窗口分批；单轮只在所有候选模型都放不下时跳过，前后批次各自独立。 */
 export function fitBatches(
   ctx: ExtensionContext,
   options: RequestOptions,
@@ -53,6 +61,7 @@ export function fitBatches(
   const limits = resolveCandidates(ctx, options).map(({ model }) => inputLimit(model)).filter((n) => n > 0);
   if (!limits.length) throw new Error("折叠模型没有可用的上下文窗口");
   const limit = Math.min(...limits);
+  const largest = Math.max(...limits);
   const byId = new Map(branch.map((entry) => [entry.id, entry]));
   const sizes = candidates.turns.map((turn) => {
     let size = 0;
@@ -68,7 +77,8 @@ export function fitBatches(
     const overhead = buildFoldPrompt({
       serialized: "", messageCount: branch.length, tokensInRange: candidates.totalTokens, focus: plan.topic,
     });
-    const budget = limit - measure(overhead, options.scale);
+    const overheadTokens = measure(overhead, options.scale);
+    const budget = limit - overheadTokens;
     let from = plan.from;
     let size = 0;
     for (let i = from; i <= plan.to; i++) {
@@ -77,9 +87,18 @@ export function fitBatches(
         from = i;
         size = 0;
       }
+      if (sizes[i - 1] + overheadTokens > largest) {
+        // 逐条向上取整可能高估临界轮次，按发请求时的完整提示词再判断一次。
+        const turn = candidates.turns[i - 1];
+        const range = { entryIds: turn.entryIds, headEntryId: turn.entryIds[0], tokensBefore: turn.tokens };
+        if (measure(rangePrompt(branch, range, plan.topic), options.scale) > largest) {
+          from = i + 1;
+          continue;
+        }
+      }
       size += sizes[i - 1];
     }
-    result.push({ ...plan, from });
+    if (from <= plan.to) result.push({ ...plan, from });
   }
   return result;
 }
@@ -205,11 +224,7 @@ export function summarizeRange(ctx: ExtensionContext, input: RequestOptions & {
   blockId: string; branch: SessionEntry[]; range: FoldRange; topic: string;
 }): Promise<FoldRecord> {
   const { blockId, branch, range, topic } = input;
-  const serialized = serializeRange(branch, range.entryIds);
-  if (!serialized.trim()) throw new Error("区间没有可摘要的文本");
-  const prompt = buildFoldPrompt({
-    serialized, messageCount: range.entryIds.length, tokensInRange: range.tokensBefore, focus: topic,
-  });
+  const prompt = rangePrompt(branch, range, topic);
   return completeWithFallback(ctx, input, prompt,
     (summary) => makeRecord(blockId, range, summary, range.tokensBefore, topic || undefined));
 }

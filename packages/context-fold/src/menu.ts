@@ -297,16 +297,13 @@ async function editSettings(ctx: ExtensionContext): Promise<void> {
 export async function foldNow(
   ctx: ExtensionContext, state: FoldState, fold: (ctx: ExtensionContext) => boolean,
 ): Promise<void> {
-  if (state.task) {
-    ctx.ui.notify("摘要正在生成中，请稍候", "warning");
-    return;
-  }
   if (state.pending) {
     ctx.ui.notify("摘要已生成，将在下次请求使用并在可写边界生效", "info");
     return;
   }
   if (!fold(ctx)) {
-    ctx.ui.notify("当前不可折叠：检查是否已启用、已暂停或没有足够的已完成轮次", "warning");
+    ctx.ui.notify(state.task ? "没有可归档的执行过程，后台摘要仍在生成中" :
+      "当前不可折叠：检查是否已启用、已暂停或没有足够的已完成轮次", "warning");
     return;
   }
   ctx.ui.notify(state.pending

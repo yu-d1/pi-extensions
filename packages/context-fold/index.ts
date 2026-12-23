@@ -40,6 +40,23 @@ export default function contextFold(pi: ExtensionAPI): void {
   const state = createState();
   let revision: string | undefined;
   let sessionFile: string | undefined;
+  let cleanup: { userId?: string; ids: Set<string> } | undefined;
+
+  // 同一轮工具循环只追加当前轮消息，不需要每次请求都重新扫描旧轮。
+  const discardedIds = (projection: ProjectedSessionEntry[]) => {
+    let userId: string | undefined;
+    for (let i = projection.length - 1; i >= 0; i--) {
+      const { sourceEntry, messages } = projection[i];
+      if (sourceEntry.type === "message" && messages[0]?.role === "user") {
+        userId = sourceEntry.id;
+        break;
+      }
+    }
+    if (!cleanup || cleanup.userId !== userId) {
+      cleanup = { userId, ids: inspect(projection, state).discarded };
+    }
+    return cleanup.ids;
+  };
 
   // 只从已提交的投影恢复状态，不能提前把边界草稿当成已经写入的记录。
   const refresh = (ctx: ExtensionContext, branch: SessionEntry[]): void => {
@@ -55,6 +72,7 @@ export default function contextFold(pi: ExtensionAPI): void {
     if (latest === revision) return;
     if (revision !== undefined) cancelWork(state);
     revision = latest;
+    cleanup = undefined;
     rebuildFromBranch(state, branch, ctx.sessionManager.buildSessionProjection().entries);
   };
 
@@ -97,12 +115,14 @@ export default function contextFold(pi: ExtensionAPI): void {
   });
 
   const stageManualArchive = (ctx: ExtensionContext, config: FoldConfig): boolean => {
-    if (!config.enabled || state.task) return false;
+    if (!config.enabled) return false;
     const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
     if (!canFoldWindow(config, window)) return false;
     const { records } = planArchive(ctx.sessionManager.buildSessionProjection().entries, state, config,
       window, "manual", state.pending);
     if (!records.length) return false;
+    // 确实有本地归档时才取消基于旧投影的摘要，避免它稍后覆盖手动草稿。
+    if (state.task) cancelWork(state);
     state.pending = [...(state.pending ?? []), ...records];
     updateStatus(ctx, state);
     return true;
@@ -129,17 +149,19 @@ export default function contextFold(pi: ExtensionAPI): void {
   // 空闲期间只能生成摘要，不能追加 context_edit。先让下一次请求使用同一份草稿，
   // 再在第一个可写边界持久化。其他扩展已改变历史前缀时不猜测消息对应关系。
   pi.on("context", (event, ctx) => {
-    if (!state.pending) return;
     if (!loadConfig().enabled) {
+      if (!state.task && !state.pending) return;
       cancelWork(state);
       updateStatus(ctx, state);
       return;
     }
     refresh(ctx, ctx.sessionManager.getBranch());
     const projection = ctx.sessionManager.buildSessionProjection().entries;
-    const drafts = pendingEdits(state, projection);
-    if (!drafts) return;
+    const drafts = pendingEdits(state, projection) ?? [];
+    const discarded = discardedIds(projection);
+    if (!drafts.length && !discarded.size) return;
     const edits = new Map<string, ReturnType<typeof summaryContent> | null>();
+    for (const id of discarded) edits.set(id, null);
     for (const draft of drafts) {
       if (draft.type === "context_edit") {
         edits.set(draft.targetId, draft.replacement === null ? null : draft.replacement.content as ReturnType<typeof summaryContent>);
@@ -194,12 +216,19 @@ export default function contextFold(pi: ExtensionAPI): void {
     const ready = completed && (settled ? !event.continue : toolUseEnd);
     // 有可写入的摘要时先写入，避免按未折叠的总量再启动一次归档。
     const automatic = ready && !drafts.length && automaticTrigger(ctx, state, config);
-    if (automatic && (!state.task || automatic === "pressure")) {
+    // 清理独立于折叠阈值和最小收益，不占块号，也不写入召回记录。
+    const discarded = discardedIds(projection);
+    for (const targetId of discarded) {
+      drafts.push({ type: "context_edit", targetId, replacement: null });
+    }
+    const view = automatic || drafts.length ? inspect(projection, state) : undefined;
+    // 本地归档不等后台模型。没有归档草稿时保留原任务，真正写入时再统一取消。
+    if (automatic && view) {
       calibrate(ctx);
       const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
       const phase = settled ? "settled" : automatic === "pressure" ? "pressure" : "running";
       const reason = automatic === "pressure" ? "窗口保底保护" : "总上下文超出阈值";
-      const archive = planArchive(projection, state, config, window, phase);
+      const archive = planArchive(projection, state, config, window, phase, [], view);
       const records = archive.records.map((record) => ({ ...record, reason }));
       applied.push(...records);
       drafts.push(...archive.answers, ...buildDrafts(records));
@@ -208,14 +237,15 @@ export default function contextFold(pi: ExtensionAPI): void {
       if (!settled && automatic) trigger(ctx);
       return;
     }
-    if (applied.length) {
-      const view = inspect(projection, state);
+    if (view && (applied.length || discarded.size)) {
       const scale = state.tokenScale || 1;
       const before = measureUsage(view, state);
       const stripped = new Set(drafts.flatMap((draft) =>
         draft.type === "custom" && draft.customType === "fold-answer" && typeof draft.data === "string" ? [draft.data] : []));
-      const after = measureUsage(view, state, applied, stripped);
-      const reason = [...new Set(applied.map((r) => r.reason ?? "历史整理"))].join("、");
+      const after = measureUsage(view, state, applied, stripped, discarded);
+      const reasons = new Set(applied.map((r) => r.reason ?? "历史整理"));
+      if (discarded.size) reasons.add("丢弃异常工具消息 " + discarded.size + " 条");
+      const reason = [...reasons].join("、");
       drafts.push({ type: "custom", customType: "fold-stats", data: {
         reason, before: Math.round(before.total * scale), after: Math.round(after.total * scale),
       } });

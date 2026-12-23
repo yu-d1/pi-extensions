@@ -35,9 +35,6 @@ export function startSummarize(
   if (trigger === "budget") {
     const raw = candidates.totalTokens + history.reduce((sum, record) => sum + record.tokensAfter, 0);
     if ((raw - MIN_HISTORY_BLOCK) * scale < budgets.minFold) return false;
-    budgetPlan = JSON.stringify([budgets.history, budgets.low(budgets.history), budgets.minFold,
-      candidates.turns.map((turn) => turn.entryIds), history.map((record) => record.blockId)]);
-    if (budgetPlan === state.lastSmallBudgetPlan) return false;
   }
 
   const task = new AbortController();
@@ -76,6 +73,18 @@ export function startSummarize(
         if (!active()) return;
         batches = fitBatches(ctx, options, visible, candidates, plans);
       }
+      const skipped = candidates.turns.length - batches.reduce((sum, b) => sum + b.to - b.from + 1, 0);
+      const skipNotice = skipped ? skipped + " 轮超过全部摘要模型的输入窗口，已保留原文" : undefined;
+      if (skipped && !batches.length && !consolidate) {
+        state.lastError = skipNotice;
+        return;
+      }
+      if (trigger === "budget") {
+        // 窗口改变后可处理的批次也会改变，不能沿用上次跳过某轮时的低收益判定。
+        budgetPlan = JSON.stringify([budgets.history, budgets.low(budgets.history), budgets.minFold,
+          batches, candidates.turns.map((turn) => turn.entryIds), history.map((record) => record.blockId)]);
+        if (budgetPlan === state.lastSmallBudgetPlan) return;
+      }
       state.batchTotal = batches.length + Number(consolidate);
       onChange();
       const jobs = batches.map((batch, i) => async () => {
@@ -111,24 +120,20 @@ export function startSummarize(
           if (!active()) return;
           state.batchDone++;
           onChange();
-          if (!parallel && errors.length) break;
         }
       };
       await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, worker));
       if (!active()) return;
-      // 仅保留从头开始的连续成功批次，防止某批失败后在历史中间留洞导致后续时间线错乱。
-      const records: FoldRecord[] = [];
-      for (let i = 0; i < batches.length; i++) {
-        if (!fresh[i]) break;
-        records.push(fresh[i]);
-      }
+      // 各批只替换自己的目标，按原位置保留成功批次，失败批次原文不动。
+      const records = fresh.filter(Boolean);
       // 按成功批次重新投影。未成功的问答仍在原处，不能给合并摘要重复分配它们的空间。
       const projected = measureUsage(view, state, records);
       const promoted = history.filter((r) => r.kind === "work");
       const total = projected.history + promoted.reduce((sum, r) => sum + r.tokensAfter, 0);
       const high = Math.floor(budgets.history / options.scale);
       const low = Math.floor(budgets.low(budgets.history) / options.scale);
-      const complete = records.length === batches.length;
+      // 不能把异常轮次两侧的独立摘要合成一块，避免后面的内容被移到异常轮之前。
+      const complete = records.length === batches.length && (!skipped || !batches.length);
       const retained = projected.users + projected.answers;
       const target = low - retained >= MIN_HISTORY_BLOCK ? low : high;
       const overflow = total > high || (historyOverflow && total > target);
@@ -179,7 +184,7 @@ export function startSummarize(
         state.pending = records.map((record, i) => assignBlockId({ ...record, reason }, ids[i]));
       }
       state.failures = records.length === 0 && errors.length ? state.failures + 1 : 0;
-      state.lastError = errors[0];
+      state.lastError = errors[0] ?? skipNotice;
     } catch (error) {
       if (!active()) return;
       state.failures++;
