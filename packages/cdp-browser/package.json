@@ -1,6 +1,6 @@
 {
   "name": "@liziy/cdp-browser",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "基于 Playwright 连接 CDP 远程/本地浏览器的 Pi 扩展 —— 支持插件/工具开关、远程 CDP 地址、本机内网映射、标签页隔离及 VNC 实时预览日志",
   "keywords": [
     "pi-extension",

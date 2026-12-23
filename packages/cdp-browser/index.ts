@@ -33,6 +33,7 @@ function buildPromptSection(cfg: CdpBrowserConfig): string {
 
   lines.push(
     "标签页隔离：仅操作和关闭本插件新建（及从中弹出）的标签页，首次操作会自动新建标签页，不会修改用户原有的标签页。",
+    "资源清理：任务全部完成且无需继续查看时，请调用 browser_tabs(action=\"close\") 关闭本次打开的标签页；会话退出或停用插件时也会自动清理。",
     "操作建议：交互前优先调用 browser_snapshot 获取最新页面元素 ref 编号与选择器；必要时使用 browser_screenshot 检查页面渲染。",
   );
 

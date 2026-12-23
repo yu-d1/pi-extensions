@@ -199,8 +199,65 @@ async function resolveConnectEndpoint(cdpUrl: string, timeoutMs: number): Promis
 
 // ── 连接生命周期 ──────────────────────────────────
 
+function countAlivePages(browser: Browser): number {
+  let total = 0;
+  for (const ctx of browser.contexts()) {
+    for (const p of ctx.pages()) {
+      if (!p.isClosed()) total++;
+    }
+  }
+  return total;
+}
+
+const FALLBACK_IDLE_URL = "https://www.baidu.com";
+
+async function resetPageToFallback(page: Page): Promise<void> {
+  if (page.isClosed()) return;
+  try {
+    if (!page.url().startsWith(FALLBACK_IDLE_URL)) {
+      await page.goto(FALLBACK_IDLE_URL, { waitUntil: "domcontentloaded", timeout: 5000 });
+    }
+  } catch {
+    // 忽略保活页重置异常
+  }
+}
+
+async function closeManagedPages(browser: Browser): Promise<void> {
+  const toClose = pruneManagedPages();
+  if (toClose.length === 0 || !browser.isConnected()) {
+    managedPages = [];
+    activePage = null;
+    return;
+  }
+
+  const totalAlive = countAlivePages(browser);
+
+  // 若浏览器只剩本插件打开的页面，保留最后一个重置为默认待机页，避免关闭最后标签页导致整个浏览器进程退出
+  const keepOne = totalAlive <= toClose.length;
+  const closeTargets = keepOne ? toClose.slice(0, -1) : toClose;
+  const keepPage = keepOne ? toClose[toClose.length - 1] : undefined;
+
+  for (const page of closeTargets) {
+    try {
+      if (!page.isClosed()) await page.close();
+    } catch {
+      // 忽略关闭单个页面时的异常
+    }
+  }
+
+  if (keepPage) {
+    await resetPageToFallback(keepPage);
+  }
+
+  managedPages = [];
+  activePage = null;
+}
+
 export async function disconnectBrowser(): Promise<void> {
   const browser = activeBrowser;
+  if (browser) {
+    await closeManagedPages(browser).catch(() => {});
+  }
   activeBrowser = null;
   connectedUrl = null;
   activePage = null;
@@ -334,16 +391,58 @@ export async function getPagesInfo(): Promise<{
 }
 
 export async function openNewTab(url?: string): Promise<Page> {
+  if (url) {
+    return navigateToUrl(url, { waitUntil: "domcontentloaded", newTab: true });
+  }
   const ctx = await ensureContext();
   const cfg = loadConfig();
   const page = await ctx.newPage();
   registerManagedPage(page);
   page.setDefaultTimeout(cfg.actionTimeout * 1000);
   activePage = page;
-  if (url) {
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: cfg.actionTimeout * 1000 });
-  }
   return page;
+}
+
+/** 导航到指定 URL；若本次新开了空白标签页但导航失败，自动关闭避免残留空白页 */
+export async function navigateToUrl(
+  url: string,
+  options: {
+    waitUntil?: "domcontentloaded" | "load" | "networkidle" | "commit";
+    newTab?: boolean;
+  } = {},
+): Promise<Page> {
+  const cfg = loadConfig();
+  const timeout = cfg.actionTimeout * 1000;
+  const waitUntil = options.waitUntil ?? "domcontentloaded";
+
+  let page: Page;
+  let createdFresh = false;
+  const prevActive = activePage;
+
+  if (options.newTab) {
+    const ctx = await ensureContext(cfg);
+    page = await ctx.newPage();
+    registerManagedPage(page);
+    page.setDefaultTimeout(timeout);
+    activePage = page;
+    createdFresh = true;
+  } else {
+    const hadManaged = pruneManagedPages().length > 0;
+    page = await ensurePage(cfg);
+    createdFresh = !hadManaged;
+  }
+
+  try {
+    await page.goto(url, { waitUntil, timeout });
+    return page;
+  } catch (err) {
+    if (createdFresh && !page.isClosed() && page.url() === "about:blank") {
+      await page.close().catch(() => {});
+      managedPages = managedPages.filter((p) => p !== page);
+      activePage = prevActive && !prevActive.isClosed() ? prevActive : null;
+    }
+    throw err;
+  }
 }
 
 export async function switchTab(index: number): Promise<Page> {
@@ -362,7 +461,7 @@ export async function switchTab(index: number): Promise<Page> {
 }
 
 export async function closeTab(index?: number): Promise<{ closedUrl: string; remaining: number }> {
-  await ensureBrowser();
+  const browser = await ensureBrowser();
   const pages = pruneManagedPages();
   if (pages.length === 0) {
     throw new Error("当前没有由插件新建的可关闭标签页。");
@@ -377,7 +476,13 @@ export async function closeTab(index?: number): Promise<{ closedUrl: string; rem
     throw new Error(`自建标签页索引 ${index} 不存在。`);
   }
   const closedUrl = target.url();
-  await target.close();
+  if (countAlivePages(browser) <= 1) {
+    // 仅剩最后一个浏览器页面时重置为默认待机页并取消托管，防止浏览器进程退出
+    await resetPageToFallback(target);
+    managedPages = managedPages.filter((p) => p !== target);
+  } else {
+    await target.close();
+  }
   const after = pruneManagedPages();
   if (activePage === target) {
     activePage = after[after.length - 1] ?? null;

@@ -13,6 +13,7 @@ import {
   closeTab,
   ensurePage,
   getPagesInfo,
+  navigateToUrl,
   openNewTab,
   readLogs,
   resolveTargetLocator,
@@ -162,11 +163,11 @@ function createBrowserTools(): ToolDefinition<any, any, any>[] {
       async execute(_id, params, signal, onUpdate, ctx) {
         const previewCfg = loadConfig();
         const mapped = rewriteLocalUrlIfNeeded(params.url, previewCfg, params.keepRemoteLocalhost === true);
-        return runBrowserAction(`导航到 ${mapped.url}`, signal, onUpdate, ctx, async (cfg) => {
-          const timeoutMs = cfg.actionTimeout * 1000;
-          const waitUntil = params.waitUntil ?? "domcontentloaded";
-          const page = params.newTab ? await openNewTab() : await ensurePage(cfg);
-          await page.goto(mapped.url, { waitUntil, timeout: timeoutMs });
+        return runBrowserAction(`导航到 ${mapped.url}`, signal, onUpdate, ctx, async () => {
+          const page = await navigateToUrl(mapped.url, {
+            waitUntil: params.waitUntil ?? "domcontentloaded",
+            newTab: params.newTab === true,
+          });
           const title = await page.title().catch(() => "(无标题)");
           const finalUrl = page.url();
           const lines = [
