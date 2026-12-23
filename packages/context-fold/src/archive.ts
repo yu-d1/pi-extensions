@@ -1,6 +1,7 @@
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import type { ProjectedSessionEntry, SessionBoundaryDraft, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { effectiveBudgets, type FoldConfig } from "./config.js";
+import { cleanAssistant } from "./context.js";
 import { summaryContent } from "./fold.js";
 import { reserveBlockIds, sortedRecords, type FoldRecord, type FoldState } from "./state.js";
 import { estimateTokensFromSummary } from "./tokens.js";
@@ -109,9 +110,11 @@ export function inspect(projection: ProjectedSessionEntry[], state: FoldState) {
     if (sourceEntry.type !== "message") continue;
     const m = messages[0];
     if (!m || (m.role !== "user" && m.role !== "assistant" && m.role !== "toolResult")) continue;
-    const entry: Entry = { ...sourceEntry, message: m };
+    const record = records.get(sourceEntry.id);
+    // 旧会话的异常回显不要再被 notes 摘录进下一批工作记忆。
+    const message = !record && m.role === "assistant" ? cleanAssistant(m) : m;
+    const entry: Entry = { ...sourceEntry, message };
     visible.push(entry);
-    const record = records.get(entry.id);
     if (record) {
       if (m.role === "user") {
         finish(true);
