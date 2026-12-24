@@ -7,6 +7,9 @@ import { reserveBlockIds, sortedRecords, type FoldRecord, type FoldState } from 
 import { estimateTokensFromSummary } from "./tokens.js";
 
 type Entry = SessionMessageEntry;
+export type AssistantContent = Extract<Entry["message"], { role: "assistant" }>["content"];
+const MAX_WORK_NOTES_CHARS = 2_400;
+
 interface Group {
   entries: Entry[];
   tokens: number;
@@ -16,18 +19,29 @@ interface Group {
 
 export interface Turn {
   user: Entry;
-  /** 仅当此前的工具调用全部配对时，才把末条回复视为可折叠的最终回答。 */
+  /** 末条助手回复正常 stop 且无工具调用时存在；已覆盖旧轮无 answer 也可整轮折叠。 */
   answer?: Entry;
   /** 后面已有用户消息（包括被历史摘要替换的用户消息），不再是当前执行现场。 */
   superseded: boolean;
   answerTokens: number;
   groups: Group[];
+  /** 该轮内归属折叠管理的可见原始条目（不含已丢弃条目与记录头，按投影顺序）。 */
+  entries: Entry[];
+  /** 用户 !cmd 等非工具调用条目的估算。 */
+  extraTokens: number;
+  /** 无最终 answer 的已结束旧轮或剥离异常调用后残留回复的估算。 */
+  residualTokens: number;
   memory: FoldRecord[];
   protected: boolean;
 }
 
+export function isFoldableTurn(turn: Turn): boolean {
+  return !turn.protected && (Boolean(turn.answer) || turn.superseded);
+}
+
 export function body(entry: Entry): string {
   const m = entry.message;
+  if (m.role === "bashExecution") return [m.command, m.output].filter(Boolean).join("\n");
   if (m.role !== "user" && m.role !== "assistant" && m.role !== "toolResult") return "";
   return typeof m.content === "string" ? m.content :
     m.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
@@ -52,8 +66,12 @@ export function inspect(projection: ProjectedSessionEntry[], state: FoldState) {
   const turns: Turn[] = [];
   const visible: Entry[] = [];
   const discarded = new Set<string>();
+  const repaired = new Map<string, AssistantContent>();
+  const repairedSizes = new Map<string, number>();
   let turn: Turn | undefined;
   let process: Entry[] = [];
+  let turnRaw: Entry[] = [];
+  let bashEntries: Entry[] = [];
 
   function finish(superseded: boolean) {
     if (!turn) return;
@@ -63,10 +81,21 @@ export function inspect(projection: ProjectedSessionEntry[], state: FoldState) {
     const answer = m?.role === "assistant" && m.stopReason === "stop" &&
       !m.content.some((p) => p.type === "toolCall") && body(last).trim() ? process.pop() : undefined;
 
-    // 只能丢弃已有后续用户消息的旧轮。不能删除还在等结果或被其他扩展改写的消息。
+    // 只能清理已有后续用户消息的旧轮；含有效正文的助手消息仅剥离未配对 toolCall。
     const discardGroup = (start: number, end: number) => {
       if (!superseded || turn?.protected) return;
-      for (let j = start; j < end; j++) discarded.add(process[j].id);
+      for (let j = start; j < end; j++) {
+        const item = process[j];
+        if (j === start && item.message.role === "assistant") {
+          const kept = item.message.content.filter((p) => p.type !== "toolCall");
+          if (kept.some((p) => p.type === "text" && p.text.trim().length > 0)) {
+            repaired.set(item.id, kept);
+            repairedSizes.set(item.id, estimateTokens({ ...item.message, content: kept } as Parameters<typeof estimateTokens>[0]));
+            continue;
+          }
+        }
+        discarded.add(item.id);
+      }
     };
     let segment = 0;
     for (let i = 0; i < process.length;) {
@@ -96,20 +125,35 @@ export function inspect(projection: ProjectedSessionEntry[], state: FoldState) {
       const entries = process.slice(start, i);
       turn.groups.push({ entries, segment, tokens: entries.reduce((sum, e) => sum + size(e), 0) });
     }
-    if (segment > 0) {
-      // 当前轮仍可能收到结果。旧轮只清理异常工具组，不将用户指令和尾部回复一并折叠。
-      if (!superseded) turn.protected = true;
+    if (segment > 0 && !superseded) {
+      // 当前轮仍可能收到结果，受保护不折叠。
+      turn.protected = true;
     } else if (answer) {
       turn.answer = answer;
       turn.answerTokens = estimateTokensFromSummary(body(answer));
     }
+    turn.entries = [turn.user, ...turnRaw.filter((e) => !discarded.has(e.id))];
+    turn.extraTokens = bashEntries.reduce((sum, e) => sum + size(e), 0);
+    if (!turn.protected && (Boolean(turn.answer) || turn.superseded)) {
+      const groupedIds = new Set(eligibleGroups(turn).flatMap((g) => g.entries.map((e) => e.id)));
+      const bashIds = new Set(bashEntries.map((e) => e.id));
+      let residual = 0;
+      for (const e of turn.entries) {
+        if (e.id === turn.user.id || e.id === turn.answer?.id || groupedIds.has(e.id) || bashIds.has(e.id)) continue;
+        residual += repairedSizes.get(e.id) ?? size(e);
+      }
+      turn.residualTokens = residual;
+    }
     process = [];
+    turnRaw = [];
+    bashEntries = [];
   }
 
   for (const { sourceEntry, messages } of projection) {
     if (sourceEntry.type !== "message") continue;
     const m = messages[0];
-    if (!m || (m.role !== "user" && m.role !== "assistant" && m.role !== "toolResult")) continue;
+    const isBash = m?.role === "bashExecution" && !m.excludeFromContext;
+    if (!m || (m.role !== "user" && m.role !== "assistant" && m.role !== "toolResult" && !isBash)) continue;
     const record = records.get(sourceEntry.id);
     // 旧会话的异常回显不要再被 notes 摘录进下一批工作记忆。
     const message = !record && m.role === "assistant" ? cleanAssistant(m) : m;
@@ -124,18 +168,25 @@ export function inspect(projection: ProjectedSessionEntry[], state: FoldState) {
     }
     if (m.role === "user") {
       finish(true);
-      turn = { user: entry, superseded: false, answerTokens: 0, groups: [], memory: [], protected: false };
+      turn = {
+        user: entry, superseded: false, answerTokens: 0, groups: [],
+        entries: [], extraTokens: 0, residualTokens: 0, memory: [], protected: false,
+      };
       turns.push(turn);
-    } else if (turn) process.push(entry);
+    } else if (turn) {
+      turnRaw.push(entry);
+      if (isBash) bashEntries.push(entry);
+      else process.push(entry);
+    }
     if (turn && edited.has(entry.id) && !answers.has(entry.id)) turn.protected = true;
   }
   finish(false);
-  return { turns, visible, discarded };
+  return { turns, visible, discarded, repaired, repairedSizes };
 }
 
 export type View = ReturnType<typeof inspect>;
 
-function eligibleGroups(turn: Turn): Group[] {
+export function eligibleGroups(turn: Turn): Group[] {
   if (turn.protected || (!turn.answer && !turn.superseded)) return [];
   return turn.answer ? turn.groups : turn.groups.filter((group) => group.entries.length > 1);
 }
@@ -143,7 +194,7 @@ function eligibleGroups(turn: Turn): Group[] {
 /** 统一按当前可见投影计量。返回未校正的估算，比较预算时只乘一次系数。 */
 export function measureUsage(
   view: View, state: FoldState, pending: FoldRecord[] = [], stripped = new Set<string>(),
-  discarded?: ReadonlySet<string>,
+  discarded?: ReadonlySet<string>, repaired?: ReadonlyMap<string, AssistantContent>,
 ) {
   const replaced = new Set(pending.flatMap((r) => r.targets ?? r.entryIds));
   if (discarded) for (const id of discarded) replaced.add(id);
@@ -158,10 +209,12 @@ export function measureUsage(
   let users = 0, answers = 0, process = 0, interrupted = 0, removed = 0;
   for (const turn of view.turns) {
     if (replaced.has(turn.user.id)) continue;
-    if (!turn.protected && turn.answer) {
-      users += size(turn.user);
-      answers += turn.answerTokens;
-      if (stripped.has(turn.answer.id)) removed += Math.max(0, size(turn.answer) - turn.answerTokens);
+    if (isFoldableTurn(turn)) {
+      users += size(turn.user) + turn.extraTokens;
+      answers += turn.answerTokens + turn.residualTokens;
+      if (turn.answer && stripped.has(turn.answer.id)) {
+        removed += Math.max(0, size(turn.answer) - turn.answerTokens);
+      }
     }
     for (const group of eligibleGroups(turn)) {
       if (replaced.has(group.entries[0].id)) continue;
@@ -169,7 +222,14 @@ export function measureUsage(
       if (!turn.answer) interrupted += group.tokens;
     }
   }
-  // 当前轮、残缺调用、中断时保留的指令和未剥离的思考不消耗已完成问答的预算。
+  if (repaired && repaired.size) {
+    for (const entry of view.visible) {
+      if (replaced.has(entry.id) || heads.has(entry.id) || !repaired.has(entry.id)) continue;
+      const keptSize = view.repairedSizes.get(entry.id);
+      if (keptSize !== undefined) removed += Math.max(0, size(entry) - keptSize);
+    }
+  }
+  // 当前轮、受保护轮和未剥离的思考不消耗可折叠历史区的预算。
   const raw = view.visible.reduce((sum, entry) =>
     sum + (replaced.has(entry.id) || heads.has(entry.id) ? 0 : size(entry)), 0);
   const live = Math.max(0, raw - users - answers - process - removed);
@@ -209,7 +269,7 @@ function notes(groups: Group[], chars: number): string {
   for (const group of groups) {
     const [call, ...results] = group.entries;
     if (call.message.role !== "assistant") continue;
-    const detail = clip(body(call), 480);
+    const detail = clip(body(call), 200);
     if (detail) progress.add(detail);
     for (const part of call.message.content) {
       if (part.type !== "toolCall") continue;
@@ -218,13 +278,13 @@ function notes(groups: Group[], chars: number): string {
       const args = part.arguments;
       const path = args?.path ?? args?.file_path;
       const name = part.name + (typeof path === "string" ? " " + clip(path, 180) : "");
-      if (result.message.isError) facts.add(name + " 失败：" + clip(body(result).slice(-600), 600));
-      else if (part.name === "ask_user_question") facts.add("用户选择：" + clip(body(result), 800));
+      if (result.message.isError) facts.add(name + " 失败：" + clip(body(result).slice(-400), 400));
+      else if (part.name === "ask_user_question") facts.add("用户选择：" + clip(body(result), 600));
       else if (part.name === "todo") continue;
       else if (part.name === "edit" || part.name === "write") facts.add("已修改：" + name);
       else if (typeof path === "string") files.add(name);
       else if (part.name === "bash" || part.name === "powershell") {
-        evidence.add(name + " 结果片段：" + clip(body(result).slice(-280), 280));
+        evidence.add(name + " 结果片段：" + clip(body(result).slice(-200), 200));
       } else files.add(name);
     }
   }
@@ -247,7 +307,8 @@ export function planArchive(
   const records: FoldRecord[] = [];
   if (!config.enabled || (phase === "settled" && config.archiveMode === "off")) return { answers, records };
   const usage = measureUsage(view, state, pending);
-  const excluded = usage.replaced;
+  const excluded = new Set(usage.replaced);
+  if (state.taskTargets) for (const id of state.taskTargets) excluded.add(id);
   const budgets = effectiveBudgets(config, window);
   const scale = state.tokenScale || 1;
   const settled = phase === "settled";
@@ -310,12 +371,12 @@ export function planArchive(
       const extract = (active || config.archiveMode !== "all") && budgets.work > 0;
       const status = extract ? taskStatus(groups) : "";
       const closed = !active && status === "任务清单已完成";
-      const chars = Math.min(Math.max(0, target - 80) * 4, before * 2, closed ? 1_200 : Infinity);
+      const chars = Math.min(Math.max(0, target - 80) * 4, before * 2, closed ? 1_200 : MAX_WORK_NOTES_CHARS);
       const summary = extract ? [status, notes(groups, chars)].filter(Boolean).join("\n").slice(0, chars) : "";
       const record: FoldRecord = {
         blockId: "b" + (state.nextSeq + result.length), kind: summary && !closed ? "work" : "archive",
         headEntryId: ids[0], entryIds: ids, summary, tokensBefore: before, tokensAfter: 0, createdAt: Date.now(),
-        reason: phase === "manual" ? "手动归档" : "总上下文超出阈值",
+        reason: phase === "manual" ? "手动归档" : undefined,
       };
       record.tokensAfter = estimateTokensFromSummary(summaryContent(record)[0].text);
       if (record.tokensAfter < before) result.push(record);
@@ -353,12 +414,14 @@ export function planArchive(
     return { answers: [], records };
   }
   if (limitMemory) {
-    // 同一批把挤占回落空间的旧工作记忆转入历史，不另发摘要请求；原文与块号保持不变。
+    // 同一批把挤占回落空间的旧工作记忆原地降级为纯召回索引，原文与块号保持不变。
     let work = measureUsage(view, state, [...pending, ...result]).work;
     for (const record of sortedRecords(state)) {
       if (work <= target) break;
       if (record.kind !== "work" || excluded.has(record.headEntryId)) continue;
-      const moved: FoldRecord = { ...record, kind: "archive", targets: [record.headEntryId], reason: "工作区超出预算" };
+      const moved: FoldRecord = {
+        ...record, kind: "archive", summary: "", targets: [record.headEntryId], reason: "工作区超出预算",
+      };
       moved.tokensAfter = estimateTokensFromSummary(summaryContent(moved)[0].text);
       result.push(moved);
       work -= record.tokensAfter;

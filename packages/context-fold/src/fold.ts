@@ -22,6 +22,8 @@ export interface CandidateTurn {
   userText: string;
   /** 该轮估算 token */
   tokens: number;
+  /** 连续可折叠段编号；跨越保留或受保护轮次时递增，不可合入同一批次 */
+  segment?: number;
 }
 
 export interface Candidates {
@@ -78,6 +80,22 @@ export function toFoldRange(candidates: Candidates, plan: BatchPlan): FoldRange 
   return { entryIds, headEntryId: entryIds[0], tokensBefore };
 }
 
+function splitBySegment(candidates: Candidates, plans: BatchPlan[]): BatchPlan[] {
+  const byIndex = new Map(candidates.turns.map((t) => [t.index, t.segment ?? 0]));
+  const result: BatchPlan[] = [];
+  for (const plan of plans) {
+    let from = plan.from;
+    for (let i = plan.from + 1; i <= plan.to; i++) {
+      if (byIndex.get(i) !== byIndex.get(from)) {
+        result.push({ ...plan, from, to: i - 1 });
+        from = i;
+      }
+    }
+    result.push({ ...plan, from, to: plan.to });
+  }
+  return result;
+}
+
 /**
  * 兜底切分：模型返回不可用时用这个。
  *
@@ -97,7 +115,7 @@ export function fallbackBatches(candidates: Candidates, count: number): BatchPla
       topic: "",
     });
   }
-  return plans;
+  return splitBySegment(candidates, plans);
 }
 
 /** 不接受越界、重叠或留空的切分，整份回退，避免把主题套到错误的轮次上。 */
@@ -110,5 +128,5 @@ export function normalizeBatches(candidates: Candidates, plans: BatchPlan[]): Ba
     }
     cursor = plan.to + 1;
   }
-  return cursor === candidates.turns.length + 1 ? sorted : fallbackBatches(candidates, 3);
+  return cursor === candidates.turns.length + 1 ? splitBySegment(candidates, sorted) : fallbackBatches(candidates, 3);
 }

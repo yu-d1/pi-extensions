@@ -22,7 +22,7 @@ export function registerTools(pi: ExtensionAPI, state: FoldState): void {
     promptSnippet: "摘要不足时取回原文。优先用 query 定位，不要为了读完整块而反复翻页。",
     parameters: Type.Object({
       blockId: Type.String({ minLength: 1, description: "块编号，如 b1、b1,b2 或 all。" }),
-      query: Type.Optional(Type.String({ description: "空格分隔关键词，返回任意命中的完整消息，之后再分页。" })),
+      query: Type.Optional(Type.String({ description: "空格分隔关键词（同时命中），返回匹配的完整消息，之后再分页。" })),
       image: Type.Optional(Type.Integer({ minimum: 1, description: "单个块内的图片序号，从 1 开始。" })),
       offset: Type.Optional(Type.Integer({ minimum: 0, description: "筛选后从第几个字符开始，默认 0，多块分别生效。" })),
     }),
@@ -75,7 +75,10 @@ function resolveBlocks(state: FoldState, raw: string): FoldRecord[] {
   const input = raw.trim().toLowerCase();
   if (input === "all" || input === "*") return recallRecords(state);
   const wanted = new Set(input.split(/[,\s]+/).map((id) => /^\d+$/.test(id) ? "b" + id : id));
-  return [...sortedRecords(state), ...(state.pending ?? [])].filter((r) => wanted.has(r.blockId));
+  const byId = new Map<string, FoldRecord>();
+  for (const r of sortedRecords(state)) byId.set(r.blockId, r);
+  for (const r of state.pending ?? []) byId.set(r.blockId, r);
+  return [...byId.values()].filter((r) => wanted.has(r.blockId));
 }
 
 function renderBlock(
@@ -99,7 +102,7 @@ function renderBlock(
     if (!value) continue;
     if (keywords.length) {
       const lower = value.toLowerCase();
-      if (!keywords.some((word) => lower.includes(word))) continue;
+      if (!keywords.every((word) => lower.includes(word))) continue;
     }
     parts.push(value);
   }
@@ -124,7 +127,7 @@ export function buildStatusText(state: FoldState, ctx: ExtensionContext): string
   const budgets = effectiveBudgets(config, window);
   const projection = ctx.sessionManager.buildSessionProjection().entries;
   const view = inspect(projection, state);
-  const current = computeCalibration(projection, ctx.sessionManager.getBranch());
+  const current = computeCalibration(projection, ctx.sessionManager.getBranch(), state.tokenFixed);
   const corrected = correctedContextEstimate(ctx, { scale: state.tokenScale || 1, fixed: state.tokenFixed }, window);
   const tokens = corrected?.tokens ?? usage?.tokens;
   const source = corrected ? "折叠后校正估算" : current ? "模型用量及后续消息估算" : "本地估算，等待模型回报";

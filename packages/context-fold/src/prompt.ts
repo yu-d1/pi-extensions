@@ -97,6 +97,8 @@ export interface PromptInput {
   tokensInRange: number;
   /** 模型指定的摘要侧重点：哪些结论必须留住 */
   focus?: string;
+  /** 单批摘要的目标篇幅参考，避免超出历史区预算导致重复合并 */
+  maxTokens?: number;
 }
 
 export function buildFoldPrompt(input: PromptInput): string {
@@ -135,6 +137,9 @@ export function buildFoldPrompt(input: PromptInput): string {
     "- 纯文本，不要 markdown 标题层级",
     "- 不要写「总结如下」之类的开场白",
     "- 按时间顺序组织",
+    ...(input.maxTokens && input.maxTokens > 0
+      ? [`- 篇幅控制在约 ${input.maxTokens} tokens 以内，超长细节留给 recall 按需查阅`]
+      : []),
     "",
     `本段包含 ${input.messageCount} 条消息，约 ${input.tokensInRange} tokens。`,
     "",

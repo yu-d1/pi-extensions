@@ -13,6 +13,9 @@ function errorText(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300);
 }
 
+const SPLIT_MIN_TURNS = 3;
+const SPLIT_MIN_TOKENS = 24_000;
+
 /** 自动、手动共用任务和取消信号。每个异步返回点都以当前任务为准。 */
 export function startSummarize(
   ctx: ExtensionContext,
@@ -22,23 +25,37 @@ export function startSummarize(
   trigger: Trigger,
   reasoning?: string,
 ): boolean {
-  if (!config.enabled || state.task || state.pending) return false;
+  const hasPendingSummary = state.pending?.some((r) => !r.kind);
+  if (!config.enabled || state.task || hasPendingSummary) return false;
   const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
   if (!canFoldWindow(config, window)) return false;
   const budgets = effectiveBudgets(config, window);
   const projection = ctx.sessionManager.buildSessionProjection().entries;
-  const { candidates, view, usage, history, consolidate, historyOverflow, reason } = planFold(projection, state, budgets, trigger);
+  const {
+    candidates, view, usage, history, demoted, barrierPos, consolidate, historyOverflow, reason,
+  } = planFold(projection, state, budgets, trigger, state.pending);
   const { visible } = view;
-  if (!candidates.turns.length && !consolidate) return false;
+  if (!candidates.turns.length && !consolidate && !demoted.length) return false;
   const scale = state.tokenScale || 1;
   let budgetPlan: string | undefined;
-  if (trigger === "budget") {
+  if (trigger === "budget" && !demoted.length) {
     const raw = candidates.totalTokens + history.reduce((sum, record) => sum + record.tokensAfter, 0);
     if ((raw - MIN_HISTORY_BLOCK) * scale < budgets.minFold) return false;
+  }
+  if (!candidates.turns.length && !consolidate && demoted.length) {
+    const replacedHeads = new Set(demoted.map((r) => r.headEntryId));
+    state.pending = [...(state.pending ?? []).filter((r) => !replacedHeads.has(r.headEntryId)), ...demoted];
+    onChange();
+    return true;
   }
 
   const task = new AbortController();
   state.task = task;
+  state.taskTargets = new Set([
+    ...candidates.turns.flatMap((t) => t.entryIds),
+    ...history.map((r) => r.headEntryId),
+    ...demoted.map((r) => r.headEntryId),
+  ]);
   const signal = task.signal;
   const active = () => state.task === task && !signal.aborted;
   const tally = state.summaryUsage;
@@ -51,6 +68,7 @@ export function startSummarize(
   } };
   const branch = ctx.sessionManager.getBranch();
   const positions = new Map(branch.map((entry, i) => [entry.id, i]));
+  const visiblePos = new Map(visible.map((entry, i) => [entry.id, i]));
   const old = new Map(sortedRecords(state).map((r) => [r.headEntryId, r]));
   const order = (a: string, b: string) => (positions.get(a) ?? Infinity) - (positions.get(b) ?? Infinity);
   const originals = (ids: string[]) => [...new Set(ids)].sort(order);
@@ -62,8 +80,10 @@ export function startSummarize(
     try {
       let batches: BatchPlan[] = [];
       if (candidates.turns.length) {
-        let plans = fallbackBatches(candidates, trigger === "budget" ? 1 : 3);
-        if (trigger !== "budget" && candidates.turns.length > 1) {
+        const shouldSplit = candidates.turns.length > 1 &&
+          (trigger !== "budget" || (candidates.turns.length >= SPLIT_MIN_TURNS && candidates.totalTokens * scale >= SPLIT_MIN_TOKENS));
+        let plans = fallbackBatches(candidates, shouldSplit ? Math.min(3, candidates.turns.length) : 1);
+        if (shouldSplit) {
           try {
             plans = normalizeBatches(candidates, await splitCandidates(ctx, { ...options, candidates }));
           } catch {
@@ -75,47 +95,127 @@ export function startSummarize(
       }
       const skipped = candidates.turns.length - batches.reduce((sum, b) => sum + b.to - b.from + 1, 0);
       const skipNotice = skipped ? skipped + " 轮超过全部摘要模型的输入窗口，已保留原文" : undefined;
-      if (skipped && !batches.length && !consolidate) {
+      if (skipped && !batches.length && !consolidate && !demoted.length) {
         state.lastError = skipNotice;
         return;
       }
-      if (trigger === "budget") {
+      if (trigger === "budget" && !demoted.length) {
         // 窗口改变后可处理的批次也会改变，不能沿用上次跳过某轮时的低收益判定。
         budgetPlan = JSON.stringify([budgets.history, budgets.low(budgets.history), budgets.minFold,
           batches, candidates.turns.map((turn) => turn.entryIds), history.map((record) => record.blockId)]);
         if (budgetPlan === state.lastSmallBudgetPlan) return;
       }
-      state.batchTotal = batches.length + Number(consolidate);
-      onChange();
-      const jobs = batches.map((batch, i) => async () => {
-        const range = toFoldRange(candidates, batch);
-        if (!range) throw new Error("切分结果未覆盖有效消息");
-        const record = await summarizeRange(ctx, {
-          ...options, blockId: "b999", branch: visible, range, topic: batch.topic,
-        });
-        // 模型读到的是精简投影，召回链必须穿透每一层工作记忆。
-        const targets = range.entryIds;
-        const entryIds = originals(targets.flatMap((id) => old.get(id)?.entryIds ?? [id]));
-        if (entryIds.some((id) => !positions.has(id))) throw new Error("归档原文不在当前分支，保留当前问答");
-        let tokensBefore = record.tokensBefore;
-        for (const id of targets) {
-          const previous = old.get(id);
-          if (previous) tokensBefore += previous.tokensBefore - previous.tokensAfter;
+      state.batchTotal = 0;
+      const firstCandidatePos = candidates.turns.length
+        ? Math.min(...candidates.turns.map((t) => visiblePos.get(t.entryIds[0]) ?? Infinity))
+        : Infinity;
+      const earlyBarrierPos = Math.min(barrierPos, firstCandidatePos);
+      const sortedHistory = [...history].sort((a, b) => order(a.headEntryId, b.headEntryId));
+      const leadingHistory = sortedHistory.filter((r) => (visiblePos.get(r.headEntryId) ?? Infinity) < earlyBarrierPos);
+      const trailingHistory = sortedHistory.filter((r) => (visiblePos.get(r.headEntryId) ?? Infinity) >= earlyBarrierPos);
+
+      const leadingExpired = leadingHistory.some((r) => r.kind === "work");
+      const leadingCanShrink = leadingHistory.length > 1 || leadingHistory.some((r) => r.tokensAfter > MIN_HISTORY_BLOCK);
+      const shouldEarlyMerge = leadingHistory.length > 0 && (
+        leadingExpired ||
+        (batches.length > 0 && leadingHistory.length > 1) ||
+        (!batches.length && (historyOverflow || trigger !== "budget") && leadingCanShrink)
+      );
+      const earlyMerge = shouldEarlyMerge ? leadingHistory : [];
+
+      const high = Math.floor(budgets.history / options.scale);
+      const low = Math.floor(budgets.low(budgets.history) / options.scale);
+      const batchEntryIds = [...new Set(batches.flatMap((b) => toFoldRange(candidates, b)?.entryIds ?? []))];
+      const baseline = measureUsage(view, state, [
+        ...(state.pending ?? []),
+        ...demoted,
+        ...(batchEntryIds.length ? [{
+          blockId: "b0", headEntryId: batchEntryIds[0], entryIds: batchEntryIds,
+          targets: batchEntryIds, summary: "", tokensBefore: 0, tokensAfter: 0, createdAt: 0,
+        }] : []),
+      ]);
+      const fixedHistory = Math.max(0, baseline.history - earlyMerge.reduce((sum, r) => sum + r.tokensAfter, 0));
+      const slots = batches.length + (earlyMerge.length ? 1 : 0);
+      const lowPool = low - fixedHistory;
+      const pool = lowPool >= MIN_HISTORY_BLOCK * Math.max(1, slots)
+        ? lowPool
+        : Math.max(MIN_HISTORY_BLOCK * Math.max(1, slots), high - fixedHistory);
+      const earlyBudget = Math.max(MIN_HISTORY_BLOCK, batches.length ? Math.floor(pool / Math.max(1, slots)) : pool);
+      const perBatchMaxTokens = batches.length
+        ? Math.max(400, Math.floor((pool * options.scale) / Math.max(1, slots)))
+        : undefined;
+
+      let earlyMerged: FoldRecord | undefined;
+      const jobs: Array<{ label: string; isMerge?: boolean; run: () => Promise<void> }> = [];
+
+      // 位于首条候选轮次之前的旧历史块无越界风险，与新批次摘要放入同一并发池同时请求。
+      if (earlyMerge.length) {
+        const targets = earlyMerge.flatMap((r) => r.targets ?? [r.headEntryId]);
+        const entryIds = originals(earlyMerge.flatMap((r) => r.entryIds));
+        if (entryIds.some((id) => !positions.has(id))) throw new Error("旧块不在当前分支，暂不合并");
+        const single = earlyMerge.length === 1 ? earlyMerge[0] : undefined;
+        const hasMaterial = earlyMerge.some((r) => Boolean(r.summary));
+        if (single?.kind === "work" && single.tokensAfter <= earlyBudget && single.summary.length >= 30) {
+          earlyMerged = { ...single, kind: undefined, targets, createdAt: Date.now() };
+        } else if (single?.kind === "work" && single.tokensAfter <= MIN_HISTORY_BLOCK) {
+          earlyMerged = { ...single, kind: "archive", summary: "", targets, reason: "工作区超出预算", createdAt: Date.now() };
+        } else if (!hasMaterial && earlyMerge.length > 1) {
+          const merged = await mergeSummaries(ctx, {
+            ...options, records: earlyMerge, blockId: "b999", entryIds, budget: earlyBudget,
+          });
+          earlyMerged = assignBlockId({ ...merged, targets }, merged.blockId);
+        } else if (earlyMerge.length > 1 || (single && single.tokensAfter > MIN_HISTORY_BLOCK)) {
+          jobs.push({
+            label: "合并",
+            isMerge: true,
+            run: async () => {
+              const merged = await mergeSummaries(ctx, {
+                ...options, records: earlyMerge, blockId: "b999", entryIds, budget: earlyBudget,
+              });
+              earlyMerged = assignBlockId({ ...merged, targets }, merged.blockId);
+            },
+          });
         }
-        fresh[i] = assignBlockId({ ...record, targets, entryIds, tokensBefore }, record.blockId);
+      }
+
+      batches.forEach((batch, i) => {
+        jobs.push({
+          label: "第 " + (i + 1) + " 批",
+          run: async () => {
+            const range = toFoldRange(candidates, batch);
+            if (!range) throw new Error("切分结果未覆盖有效消息");
+            const record = await summarizeRange(ctx, {
+              ...options, blockId: "b999", branch: visible, range, topic: batch.topic, maxTokens: perBatchMaxTokens,
+            });
+            // 模型读到的是精简投影，召回链必须穿透每一层工作记忆。
+            const targets = range.entryIds;
+            const entryIds = originals(targets.flatMap((id) => old.get(id)?.entryIds ?? [id]));
+            if (entryIds.some((id) => !positions.has(id))) throw new Error("归档原文不在当前分支，保留当前问答");
+            let tokensBefore = record.tokensBefore;
+            for (const id of targets) {
+              const previous = old.get(id);
+              if (previous) tokensBefore += previous.tokensBefore - previous.tokensAfter;
+            }
+            fresh[i] = assignBlockId({ ...record, targets, entryIds, tokensBefore }, record.blockId);
+          },
+        });
       });
+
+      state.batchTotal = jobs.length;
+      onChange();
 
       let cursor = 0;
       const parallel = config.batchMode === "parallel";
       const concurrency = parallel ? Math.min(MAX_CONCURRENCY, config.batchConcurrency) : 1;
       const worker = async () => {
         while (active() && cursor < jobs.length) {
-          const index = cursor++;
+          const job = jobs[cursor++];
           try {
-            await jobs[index]();
+            await job.run();
           } catch (error) {
             if (!active()) return;
-            errors.push("第 " + (index + 1) + " 批：" + errorText(error));
+            const msg = errorText(error);
+            if (!job.isMerge || !msg.includes("摘要未节省空间")) errors.push(job.label + "：" + msg);
           }
           if (!active()) return;
           state.batchDone++;
@@ -124,66 +224,102 @@ export function startSummarize(
       };
       await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, worker));
       if (!active()) return;
+
       // 各批只替换自己的目标，按原位置保留成功批次，失败批次原文不动。
-      const records = fresh.filter(Boolean);
-      // 按成功批次重新投影。未成功的问答仍在原处，不能给合并摘要重复分配它们的空间。
-      const projected = measureUsage(view, state, records);
-      const promoted = history.filter((r) => r.kind === "work");
-      const total = projected.history + promoted.reduce((sum, r) => sum + r.tokensAfter, 0);
-      const high = Math.floor(budgets.history / options.scale);
-      const low = Math.floor(budgets.low(budgets.history) / options.scale);
-      // 不能把异常轮次两侧的独立摘要合成一块，避免后面的内容被移到异常轮之前。
-      const complete = records.length === batches.length && (!skipped || !batches.length);
+      const batchRecords = fresh.filter(Boolean);
+      const records: FoldRecord[] = [...(earlyMerged ? [earlyMerged] : []), ...batchRecords];
+      const isPrefixRecord = (r: FoldRecord) => (visiblePos.get(r.headEntryId) ?? Infinity) < barrierPos;
+      const prefixBatchCount = batches.filter((b) => {
+        const range = toFoldRange(candidates, b);
+        return range ? (visiblePos.get(range.headEntryId) ?? Infinity) < barrierPos : false;
+      }).length;
+      const prefixTurnsCount = candidates.turns.filter((t) => (visiblePos.get(t.entryIds[0]) ?? Infinity) < barrierPos).length;
+      const prefixCoveredTurns = batches.reduce((sum, b) => {
+        const range = toFoldRange(candidates, b);
+        return range && (visiblePos.get(range.headEntryId) ?? Infinity) < barrierPos ? sum + b.to - b.from + 1 : sum;
+      }, 0);
+      const prefixRecords = batchRecords.filter(isPrefixRecord);
+      const suffixRecords = batchRecords.filter((r) => !isPrefixRecord(r));
+      const prefixComplete = prefixRecords.length === prefixBatchCount &&
+        (prefixCoveredTurns === prefixTurnsCount || !prefixBatchCount);
+
+      // 仅当并发完成后仍超出历史区上限，或存在夹在候选轮次之后的未合并旧块时，才执行兜底合并。
+      const activeHistory = [...(earlyMerged ? [earlyMerged] : leadingHistory), ...trailingHistory];
+      const unmergedPromoted = activeHistory.filter((r) => r.kind === "work");
+      const projected = measureUsage(view, state, [...(state.pending ?? []), ...records, ...demoted]);
+      const total = projected.history + unmergedPromoted.reduce((sum, r) => sum + r.tokensAfter, 0);
       const retained = projected.users + projected.answers;
       const target = low - retained >= MIN_HISTORY_BLOCK ? low : high;
       const overflow = total > high || (historyOverflow && total > target);
-      // 普通历史整理已回落时不再额外发合并请求；部分失败也不截短成功批次。
-      const merge = !complete ? [] : overflow ? [...history, ...records] :
-        consolidate && trigger !== "budget" ? [...history] : promoted;
-      if (merge.length) {
-        state.batchTotal = batches.length + 1;
+      const canFallbackOverflow = overflow && (prefixRecords.length > 0 || trailingHistory.length > 0 || !earlyMerged);
+      const lateMerge = !prefixComplete ? [] : canFallbackOverflow ? [...activeHistory, ...prefixRecords] :
+        consolidate && trigger !== "budget" && trailingHistory.length > 0 ? [...activeHistory] : unmergedPromoted;
+
+      if (lateMerge.length) {
+        state.batchTotal = jobs.length + 1;
         onChange();
-        merge.sort((a, b) => order(a.headEntryId, b.headEntryId));
-        const targets = merge.flatMap((r) => r.targets ?? [r.headEntryId]);
-        const entryIds = originals(merge.flatMap((r) => r.entryIds));
+        lateMerge.sort((a, b) => order(a.headEntryId, b.headEntryId));
+        const targets = lateMerge.flatMap((r) => r.targets ?? [r.headEntryId]);
+        const entryIds = originals(lateMerge.flatMap((r) => r.entryIds));
         if (entryIds.some((id) => !positions.has(id))) throw new Error("旧块不在当前分支，暂不合并");
-        const outside = total - merge.reduce((sum, r) => sum + r.tokensAfter, 0);
-        // 最新完整问答可能独自跨过低水位，此时优先保留它，使用上限内的剩余空间。
+        const outside = total - lateMerge.reduce((sum, r) => sum + r.tokensAfter, 0);
         const allowance = low - outside;
         const budget = allowance >= MIN_HISTORY_BLOCK ? allowance : Math.max(MIN_HISTORY_BLOCK, high - outside);
         try {
-          // 单个短工作摘录转入历史只需换索引，不让模型重写成更长的摘要。
-          const single = merge.length === 1 ? merge[0] : undefined;
-          if (single?.kind === "work" && single.tokensAfter <= budget) {
-            records.unshift({ ...single, kind: "archive", targets, createdAt: Date.now() });
-          } else {
+          const single = lateMerge.length === 1 ? lateMerge[0] : undefined;
+          const mergedSet = new Set(lateMerge);
+          const replaceMerged = (nextRecord: FoldRecord) => {
+            const kept = canFallbackOverflow ? suffixRecords : records.filter((r) => !mergedSet.has(r));
+            records.length = 0;
+            records.push(nextRecord, ...kept);
+            records.sort((a, b) => order(a.headEntryId, b.headEntryId));
+          };
+          if (single?.kind === "work" && single.tokensAfter <= budget && single.summary.length >= 30) {
+            replaceMerged({ ...single, kind: undefined, targets, createdAt: Date.now() });
+          } else if (single?.kind === "work" && single.tokensAfter <= MIN_HISTORY_BLOCK) {
+            replaceMerged({ ...single, kind: "archive", summary: "", targets, reason: "工作区超出预算", createdAt: Date.now() });
+          } else if (lateMerge.length > 1 || (single && single.tokensAfter > MIN_HISTORY_BLOCK)) {
             const merged = await mergeSummaries(ctx, {
-              ...options, records: merge, blockId: "b999", entryIds, budget,
+              ...options, records: lateMerge, blockId: "b999", entryIds, budget,
             });
             if (!active()) return;
-            if (overflow) records.length = 0;
-            records.unshift({ ...merged, targets });
+            replaceMerged(assignBlockId({ ...merged, targets }, merged.blockId));
           }
         } catch (error) {
           if (!active()) return;
-          errors.push("合并：" + errorText(error));
-          // 合并失败保留原有记忆，已成功的独立批次仍可使用。
+          const msg = errorText(error);
+          if (!msg.includes("摘要未节省空间")) errors.push("合并：" + msg);
         }
         state.batchDone++;
       }
-      if (records.length && budgetPlan) {
-        const after = measureUsage(view, state, records);
+      const combined = [...records, ...demoted];
+      if (combined.length && budgetPlan) {
+        const after = measureUsage(view, state, [...(state.pending ?? []), ...combined]);
         if ((usage.total - after.total) * scale < budgets.minFold) {
           if (!errors.length) state.lastSmallBudgetPlan = budgetPlan;
-          records.length = 0;
+          combined.length = 0;
         }
       }
-      if (records.length) {
-        state.lastSmallBudgetPlan = undefined;
-        const ids = reserveBlockIds(state, records.length);
-        state.pending = records.map((record, i) => assignBlockId({ ...record, reason }, ids[i]));
+      if (combined.length) {
+        const nowVisible = new Set(
+          ctx.sessionManager.buildSessionProjection().entries.filter((e) => e.messages.length).map((e) => e.sourceEntry.id),
+        );
+        const valid = combined.filter((r) => (r.targets ?? r.entryIds).every((id) => nowVisible.has(id)));
+        if (valid.length) {
+          state.lastSmallBudgetPlan = undefined;
+          const freshCount = valid.filter((r) => r.blockId === "b999").length;
+          const ids = reserveBlockIds(state, freshCount);
+          let seqIdx = 0;
+          const finalized = valid.map((record) => record.blockId === "b999"
+            ? assignBlockId({ ...record, reason: record.reason ?? reason }, ids[seqIdx++])
+            : assignBlockId({ ...record, reason: record.reason ?? reason }, record.blockId));
+          const covered = new Set(finalized.flatMap((r) => [...r.entryIds, ...(r.targets ?? [])]));
+          const keptPending = (state.pending ?? []).filter((r) =>
+            !r.entryIds.some((id) => covered.has(id)) && !(r.targets ?? []).some((id) => covered.has(id)));
+          state.pending = [...keptPending, ...finalized];
+        }
       }
-      state.failures = records.length === 0 && errors.length ? state.failures + 1 : 0;
+      state.failures = records.length === 0 && !demoted.length && errors.length ? state.failures + 1 : 0;
       state.lastError = errors[0] ?? skipNotice;
     } catch (error) {
       if (!active()) return;
@@ -192,6 +328,7 @@ export function startSummarize(
     } finally {
       if (active()) {
         state.task = undefined;
+        state.taskTargets = undefined;
         state.batchTotal = state.batchDone = 0;
         onChange();
       }

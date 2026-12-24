@@ -41,6 +41,10 @@ export interface FoldState {
   tokenFixed: number;
   /** 控制器同时作为任务身份，旧任务不得修改新任务的状态。 */
   task?: AbortController;
+  /** 当前后台摘要锁定的可见条目集合，近期无交集的本地归档不中断后台任务。 */
+  taskTargets?: Set<string>;
+  /** 本地归档落盘后仍需紧接着启动后台历史摘要的触发原因。 */
+  deferredTrigger?: "budget" | "pressure";
   pending?: FoldRecord[];
   summaryUsage: FoldModelUsage & { responses: number };
   awaitingUsageAfterFold: boolean;
@@ -60,6 +64,8 @@ export function createState(): FoldState {
     tokenScale: 0,
     tokenFixed: 0,
     task: undefined,
+    taskTargets: undefined,
+    deferredTrigger: undefined,
     pending: undefined,
     summaryUsage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, responses: 0 },
     awaitingUsageAfterFold: false,
@@ -71,10 +77,11 @@ export function createState(): FoldState {
   };
 }
 
-export function cancelWork(state: FoldState): void {
+export function cancelWork(state: FoldState, keepPending = false): void {
   const task = state.task;
   state.task = undefined;
-  state.pending = undefined;
+  state.taskTargets = undefined;
+  if (!keepPending) state.pending = undefined;
   state.batchTotal = state.batchDone = 0;
   task?.abort();
 }
@@ -138,13 +145,17 @@ export function rebuildFromBranch(state: FoldState, branch: SessionEntry[], proj
     if (head.role !== "user" && head.role !== "assistant" && head.role !== "toolResult") continue;
     const content = head.content;
     const first = typeof content === "string" ? content : content[0]?.type === "text" ? content[0].text : "";
-    if (!first.startsWith("[" + recordLabel(record) + " " + record.blockId + " ·")) continue;
+    if (!isFoldHeader(first, record.blockId)) continue;
     if (record.merged) {
       record.entryIds.sort((a, b) => (positions.get(a) ?? Infinity) - (positions.get(b) ?? Infinity));
     }
     active.set(record.blockId, record);
   }
   state.records = active;
+}
+
+export function isFoldHeader(text: string, blockId: string): boolean {
+  return new RegExp("^\\[(?:历史摘要|工作记忆|过程归档|context-fold)\\s+" + blockId + "\\b").test(text);
 }
 
 export function recordLabel(record: FoldRecord): string {

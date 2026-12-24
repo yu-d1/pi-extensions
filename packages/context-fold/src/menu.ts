@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   ARCHIVE_MODES, PRESETS, presetLabel,
@@ -181,8 +182,9 @@ async function pickModel(ctx: ExtensionContext, chosen: FoldModelRef[]): Promise
   return { provider: selected.provider, modelId: selected.modelId, reasoning: level };
 }
 
-async function editSettings(ctx: ExtensionContext): Promise<void> {
-  const next: FoldConfig = { ...loadConfig() };
+async function editSettings(ctx: ExtensionContext): Promise<boolean> {
+  const initial = loadConfig();
+  const next: FoldConfig = { ...initial, foldModels: initial.foldModels.map((m) => ({ ...m })) };
   const window = modelWindow(ctx);
 
   while (true) {
@@ -289,26 +291,38 @@ async function editSettings(ctx: ExtensionContext): Promise<void> {
     }
   }
 
+  if (isDeepStrictEqual(initial, next)) return false;
   saveConfig(next);
   ctx.ui.notify("设置已保存\n" + configSummary(next, window).join("\n"), "info");
+  return true;
 }
 
 /** 手动触发一次折叠，绕过阈值判断 */
 export async function foldNow(
   ctx: ExtensionContext, state: FoldState, fold: (ctx: ExtensionContext) => boolean,
 ): Promise<void> {
-  if (state.pending) {
-    ctx.ui.notify("摘要已生成，将在下次请求使用并在可写边界生效", "info");
+  const hadSummaryPending = Boolean(state.pending?.some((r) => !r.kind));
+  if (hadSummaryPending) {
+    ctx.ui.notify("历史摘要已生成，将在下次请求使用并在可写边界生效", "info");
     return;
   }
   if (!fold(ctx)) {
-    ctx.ui.notify(state.task ? "没有可归档的执行过程，后台摘要仍在生成中" :
-      "当前不可折叠：检查是否已启用、已暂停或没有足够的已完成轮次", "warning");
+    if (state.task) {
+      ctx.ui.notify("没有新增可归档的执行过程，后台摘要仍在生成中", "info");
+    } else if (state.pending?.length) {
+      ctx.ui.notify("过程归档已准备就绪，将在下次请求生效；当前没有更多可折叠轮次", "info");
+    } else {
+      ctx.ui.notify("当前不可折叠：检查是否已启用、已暂停或没有足够的已完成轮次", "warning");
+    }
     return;
   }
-  ctx.ui.notify(state.pending
-    ? "已准备归档执行过程，下次请求优先使用，原文可召回。问答和记忆预算将在归档写入后检查。"
-    : "已开始生成摘要，将优先用于下一次请求，并在可写边界写入会话", "info");
+  if (state.task && state.pending?.length) {
+    ctx.ui.notify("已准备归档执行过程，并同步在后台生成历史摘要；将在下次请求与可写边界生效", "info");
+  } else if (state.task) {
+    ctx.ui.notify("已开始生成历史摘要，将优先用于下一次请求，并在可写边界写入会话", "info");
+  } else {
+    ctx.ui.notify("已准备归档执行过程，下次请求优先使用，原文可召回", "info");
+  }
 }
 
 export async function showMenu(ctx: ExtensionContext, state: FoldState): Promise<void> {
@@ -318,9 +332,10 @@ export async function showMenu(ctx: ExtensionContext, state: FoldState): Promise
   if (choice === MENU_STATUS) {
     ctx.ui.notify(buildStatusText(state, ctx), "info");
   } else if (choice === MENU_SETTINGS) {
-    await editSettings(ctx);
-    cancelWork(state);
-    ctx.ui.setStatus("context-fold", undefined);
+    if (await editSettings(ctx)) {
+      cancelWork(state);
+      ctx.ui.setStatus("context-fold", undefined);
+    }
   }
 }
 
@@ -352,9 +367,10 @@ export function registerMenu(
         case "settings":
         case "c": {
           ctx.ui.notify(configSummary(loadConfig(), modelWindow(ctx)).join("\n"), "info");
-          await editSettings(ctx);
-          cancelWork(state);
-          ctx.ui.setStatus("context-fold", undefined);
+          if (await editSettings(ctx)) {
+            cancelWork(state);
+            ctx.ui.setStatus("context-fold", undefined);
+          }
           return;
         }
         case "reset": {

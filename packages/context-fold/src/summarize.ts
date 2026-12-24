@@ -42,11 +42,11 @@ function measure(text: string, scale: number): number {
   return Math.ceil(estimateTokensFromSummary(text) * scale);
 }
 
-function rangePrompt(branch: SessionEntry[], range: FoldRange, topic: string): string {
+function rangePrompt(branch: SessionEntry[], range: FoldRange, topic: string, maxTokens?: number): string {
   const serialized = serializeRange(branch, range.entryIds);
   if (!serialized.trim()) throw new Error("区间没有可摘要的文本");
   return buildFoldPrompt({
-    serialized, messageCount: range.entryIds.length, tokensInRange: range.tokensBefore, focus: topic,
+    serialized, messageCount: range.entryIds.length, tokensInRange: range.tokensBefore, focus: topic, maxTokens,
   });
 }
 
@@ -221,10 +221,10 @@ export function assignBlockId(record: FoldRecord, blockId: string): FoldRecord {
 }
 
 export function summarizeRange(ctx: ExtensionContext, input: RequestOptions & {
-  blockId: string; branch: SessionEntry[]; range: FoldRange; topic: string;
+  blockId: string; branch: SessionEntry[]; range: FoldRange; topic: string; maxTokens?: number;
 }): Promise<FoldRecord> {
-  const { blockId, branch, range, topic } = input;
-  const prompt = rangePrompt(branch, range, topic);
+  const { blockId, branch, range, topic, maxTokens } = input;
+  const prompt = rangePrompt(branch, range, topic, maxTokens);
   return completeWithFallback(ctx, input, prompt,
     (summary) => makeRecord(blockId, range, summary, range.tokensBefore, topic || undefined));
 }
@@ -251,7 +251,13 @@ export function mergeSummaries(ctx: ExtensionContext, input: RequestOptions & {
     return makeRecord(blockId, range, summary, previousSize, undefined, true);
   };
   if (!material) {
-    return Promise.resolve(finish("早期执行过程已归档，查询当时的工具调用、文件内容和执行结果请召回原文。"));
+    // 多个纯过程归档索引直接合并为单个索引块，无需调用模型或填充额外占位文案。
+    const record: FoldRecord = {
+      ...range, blockId, kind: "archive", summary: "", tokensAfter: 0, merged: true, createdAt: Date.now(),
+    };
+    record.tokensAfter = estimateTokensFromSummary(summaryContent(record)[0].text);
+    if (record.tokensAfter >= previousSize) throw new Error("摘要未节省空间，保留原内容");
+    return Promise.resolve(record);
   }
   return completeWithFallback(ctx, input, prompt, finish);
 }

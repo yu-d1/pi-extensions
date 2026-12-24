@@ -1,6 +1,7 @@
-import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { FoldCalibration } from "./tokens.js";
+import {
+  estimateVisibleMessages, lastContextRewriteIndex, usageOf, type FoldCalibration,
+} from "./tokens.js";
 
 /** 折叠后宿主退回字符估算时，由 context-fold 提供的校正值。 */
 export interface SharedContextEstimate {
@@ -36,21 +37,6 @@ export function publishContextEstimate(provider: ContextEstimateProvider): () =>
   return () => providers.delete(provider);
 }
 
-function usageTotal(message: { role: string; stopReason?: string; usage?: {
-  totalTokens?: number; input?: number; output?: number; cacheRead?: number; cacheWrite?: number;
-} }): number {
-  if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") return 0;
-  const usage = message.usage;
-  if (!usage) return 0;
-  return usage.totalTokens || (usage.input || 0) + (usage.output || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
-}
-
-function isUsageSample(message: { role: string; stopReason?: string; usage?: {
-  totalTokens?: number; input?: number; output?: number; cacheRead?: number; cacheWrite?: number;
-} }): boolean {
-  return usageTotal(message) > 0;
-}
-
 /**
  * 仅在宿主已经失效（最近一次上下文改写晚于最新真实用量）时返回校正估算。
  * 有真实用量时返回 undefined，交给宿主原值。
@@ -62,29 +48,16 @@ export function correctedContextEstimate(
 ): SharedContextEstimate | undefined {
   if (window <= 0) return undefined;
   const branch = ctx.sessionManager.getBranch();
-  let lastEdit = -1;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const entry = branch[i];
-    if (entry.type === "context_edit" || entry.type === "compaction") { lastEdit = i; break; }
-  }
+  const lastEdit = lastContextRewriteIndex(branch);
   if (lastEdit < 0) return undefined;
   const indexById = new Map(branch.map((entry, index) => [entry.id, index]));
   const projection = ctx.sessionManager.buildSessionProjection().entries;
-  let usageAfterEdit = false;
   for (const { sourceEntry, messages } of projection) {
     const index = indexById.get(sourceEntry.id);
     if (index === undefined || index <= lastEdit) continue;
-    if (messages.some((m) => isUsageSample(m as Parameters<typeof isUsageSample>[0]))) usageAfterEdit = true;
+    if (messages.some((m) => usageOf(m as Parameters<typeof usageOf>[0]) > 0)) return undefined;
   }
-  if (usageAfterEdit) return undefined;
-  // 与宿主 estimateProjectedContextTokens 的退化路径一致：系统消息只计一条，其余全部累计。
-  const messages = projection.flatMap((e) => e.messages);
-  const system = messages.filter((m) => m.role === "system").at(-1);
-  let raw = 0;
-  for (const message of messages) {
-    if (message.role === "system" && message !== system) continue;
-    raw += estimateTokens(message as Parameters<typeof estimateTokens>[0]);
-  }
+  const raw = estimateVisibleMessages(projection.flatMap((e) => e.messages));
   if (raw <= 0) return undefined;
   const tokens = Math.round(calibration.fixed + calibration.scale * raw);
   return { tokens, window };

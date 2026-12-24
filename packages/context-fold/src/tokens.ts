@@ -16,7 +16,7 @@ export interface FoldCalibration {
   fixed: number;
 }
 
-function usageOf(message: { role: string; stopReason?: string; usage?: {
+export function usageOf(message: { role: string; stopReason?: string; usage?: {
   totalTokens?: number; input?: number; output?: number; cacheRead?: number; cacheWrite?: number;
 } }): number {
   if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") return 0;
@@ -25,27 +25,34 @@ function usageOf(message: { role: string; stopReason?: string; usage?: {
   return usage.totalTokens || (usage.input || 0) + (usage.output || 0) + (usage.cacheRead || 0) + (usage.cacheWrite || 0);
 }
 
-function visibleEstimate(entries: readonly ProjectedSessionEntry[], pos: number, upto: number): number {
-  const { messages } = entries[pos];
-  const before = entries[pos].sourceEntry.type === "message" ? messages.slice(0, upto + 1) : [];
-  const visible = entries.slice(0, pos).flatMap((e) => e.messages).concat(before);
-  // usage 包含系统提示和工具声明。校准分母也计入当前系统消息，
-  // 否则短问答会被固定开销放大到上限，过早触发回答预算。
-  const system = visible.filter((m) => m.role === "system").at(-1);
-  return visible.reduce((sum, m) => sum + (m.role === "system" && m !== system
+export function lastContextRewriteIndex(branch: readonly SessionEntry[]): number {
+  for (let i = branch.length - 1; i >= 0; i--) {
+    if (branch[i].type === "context_edit" || branch[i].type === "compaction") return i;
+  }
+  return -1;
+}
+
+/** 与宿主退化估算口径一致：系统消息只计最新一条，其余全部累计。 */
+export function estimateVisibleMessages(messages: readonly { role: string }[]): number {
+  const system = messages.filter((m) => m.role === "system").at(-1);
+  return messages.reduce((sum, m) => sum + (m.role === "system" && m !== system
     ? 0 : estimateTokens(m as Parameters<typeof estimateTokens>[0])), 0);
 }
 
-/** 仅使用最近一次上下文改写之后的真实用量；改写后必须等待新响应。 */
+function visibleEstimate(entries: readonly ProjectedSessionEntry[], pos: number, upto: number): number {
+  const { messages } = entries[pos];
+  const before = entries[pos].sourceEntry.type === "message" ? messages.slice(0, upto + 1) : [];
+  return estimateVisibleMessages(entries.slice(0, pos).flatMap((e) => e.messages).concat(before));
+}
+
+/** 仅使用最近一次上下文改写之后的真实用量；单样本时复用已有固定开销避免衰减归零。 */
 export function computeCalibration(
   entries: readonly ProjectedSessionEntry[],
   branch: readonly SessionEntry[],
+  priorFixed = 0,
 ): FoldCalibration | undefined {
   const indexById = new Map(branch.map((entry, index) => [entry.id, index]));
-  let lastEdit = -1;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    if (branch[i].type === "context_edit" || branch[i].type === "compaction") { lastEdit = i; break; }
-  }
+  const lastEdit = lastContextRewriteIndex(branch);
   const samples: { estimated: number; real: number }[] = [];
   for (let pos = entries.length - 1; pos >= 0 && samples.length < 2; pos--) {
     const { sourceEntry, messages } = entries[pos];
@@ -71,9 +78,10 @@ export function computeCalibration(
       if (fixed >= 0 && fixed <= latest.real * 0.6) return { scale, fixed };
     }
   }
-  const ratio = latest.real / latest.estimated;
-  if (!Number.isFinite(ratio)) return undefined;
-  return { scale: Math.min(MAX_SCALE, Math.max(MIN_SCALE, ratio)), fixed: 0 };
+  const reusableFixed = priorFixed > 0 && priorFixed <= latest.real * 0.6 ? priorFixed : 0;
+  const ratio = (latest.real - reusableFixed) / latest.estimated;
+  if (!Number.isFinite(ratio) || ratio <= 0) return undefined;
+  return { scale: Math.min(MAX_SCALE, Math.max(MIN_SCALE, ratio)), fixed: reusableFixed };
 }
 
 /** 仅使用最后一次未失效的真实用量；折叠/上下文编辑后必须等待新响应。 */

@@ -2,15 +2,17 @@ import { isDeepStrictEqual } from "node:util";
 import type {
   AgentBeforeSettleEvent, ExtensionAPI, ExtensionContext, ProjectedSessionEntry, SessionEntry, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { canFoldWindow, loadConfig, type FoldConfig } from "./src/config.js";
-import { inspect, measureUsage, planArchive } from "./src/archive.js";
+import { canFoldWindow, effectiveBudgets, effectiveFoldAt, loadConfig, type FoldConfig } from "./src/config.js";
+import { inspect, measureUsage, planArchive, type AssistantContent } from "./src/archive.js";
 import { correctedContextEstimate, publishContextEstimate } from "./src/estimate.js";
 import { cleanAssistant, memoryMessage, stripMemoryEcho } from "./src/context.js";
-import { buildDrafts, summaryContent } from "./src/fold.js";
+import { buildDrafts } from "./src/fold.js";
 import { registerMenu } from "./src/menu.js";
+import type { Trigger } from "./src/plan.js";
 import { automaticTrigger, MAX_FAILURES, startSummarize } from "./src/run.js";
 import {
-  cancelWork, createState, recallRecords, rebuildFromBranch, resetState, sortedRecords, type FoldRecord, type FoldState,
+  cancelWork, createState, isFoldHeader, recallRecords, rebuildFromBranch, resetState, sortedRecords,
+  type FoldRecord, type FoldState,
 } from "./src/state.js";
 import { computeCalibration } from "./src/tokens.js";
 import { registerTools } from "./src/tools.js";
@@ -18,33 +20,35 @@ import { registerTools } from "./src/tools.js";
 function updateStatus(ctx: ExtensionContext, state: FoldState): void {
   const progress = state.batchTotal > 1 ? " " + state.batchDone + "/" + state.batchTotal : "";
   try {
-    ctx.ui.setStatus("context-fold", state.task ? "折叠中..." + progress : state.pending ? "待生效" : undefined);
+    ctx.ui.setStatus("context-fold", state.task ? "折叠中..." + progress : state.pending?.length ? "待生效" : undefined);
   } catch {
     // 后台任务可能晚于会话界面关闭。
   }
 }
 
-/** refresh 已核对编辑版本；旧块的隐藏原文不属于本轮编辑目标。 */
-function pendingRecords(state: FoldState, projection: ProjectedSessionEntry[]) {
+/** 逐块核对目标条目是否仍在投影中可见且互不重叠，单个过期草稿不连累其余有效块。 */
+function pendingRecords(state: FoldState, projection: ProjectedSessionEntry[]): FoldRecord[] | undefined {
   const records = state.pending;
-  if (!records) return;
+  if (!records?.length) return;
   const visible = new Set(projection.filter((e) => e.messages.length).map((e) => e.sourceEntry.id));
+  const valid: FoldRecord[] = [];
   for (const record of records) {
-    for (const id of record.targets ?? record.entryIds) {
-      if (!visible.delete(id)) return;
-    }
+    const targets = record.targets ?? record.entryIds;
+    if (!targets.every((id) => visible.has(id))) continue;
+    for (const id of targets) visible.delete(id);
+    valid.push(record);
   }
-  return records;
+  return valid.length ? valid : undefined;
 }
 
 export default function contextFold(pi: ExtensionAPI): void {
   const state = createState();
   let revision: string | undefined;
   let sessionFile: string | undefined;
-  let cleanup: { userId?: string; ids: Set<string> } | undefined;
+  let cleanup: { userId?: string; discarded: Set<string>; repaired: Map<string, AssistantContent> } | undefined;
 
   // 同一轮工具循环只追加当前轮消息，不需要每次请求都重新扫描旧轮。
-  const discardedIds = (projection: ProjectedSessionEntry[]) => {
+  const cleanupPlan = (projection: ProjectedSessionEntry[]) => {
     let userId: string | undefined;
     for (let i = projection.length - 1; i >= 0; i--) {
       const { sourceEntry, messages } = projection[i];
@@ -54,27 +58,37 @@ export default function contextFold(pi: ExtensionAPI): void {
       }
     }
     if (!cleanup || cleanup.userId !== userId) {
-      cleanup = { userId, ids: inspect(projection, state).discarded };
+      const { discarded, repaired } = inspect(projection, state);
+      cleanup = { userId, discarded, repaired };
     }
-    return cleanup.ids;
+    return cleanup;
   };
 
-  // 只从已提交的投影恢复状态，不能提前把边界草稿当成已经写入的记录。
+  // 只从已提交的投影恢复状态；近期无交集的本地归档不中断正在运行的旧轮后台摘要。
   const refresh = (ctx: ExtensionContext, branch: SessionEntry[]): void => {
     let latest = "";
+    let latestType = "";
     for (let i = branch.length - 1; i >= 0; i--) {
       const entry = branch[i];
       if (entry.type === "context_edit" || entry.type === "compaction" ||
           (entry.type === "custom" && entry.customType === "fold-record")) {
         latest = entry.id;
+        latestType = entry.type;
         break;
       }
     }
     if (latest === revision) return;
-    if (revision !== undefined) cancelWork(state);
+    const projection = ctx.sessionManager.buildSessionProjection().entries;
+    if (revision !== undefined) {
+      const visible = new Set(projection.filter((e) => e.messages.length).map((e) => e.sourceEntry.id));
+      const taskInvalid = latestType === "compaction" ||
+        Boolean(state.taskTargets && [...state.taskTargets].some((id) => !visible.has(id)));
+      if (taskInvalid) cancelWork(state);
+      else if (state.pending) state.pending = pendingRecords(state, projection);
+    }
     revision = latest;
     cleanup = undefined;
-    rebuildFromBranch(state, branch, ctx.sessionManager.buildSessionProjection().entries);
+    rebuildFromBranch(state, branch, projection);
   };
 
   function resync(ctx: ExtensionContext): void {
@@ -122,14 +136,17 @@ export default function contextFold(pi: ExtensionAPI): void {
     const { records } = planArchive(ctx.sessionManager.buildSessionProjection().entries, state, config,
       window, "manual", state.pending);
     if (!records.length) return false;
-    // 确实有本地归档时才取消基于旧投影的摘要，避免它稍后覆盖手动草稿。
-    if (state.task) cancelWork(state);
-    state.pending = [...(state.pending ?? []), ...records];
+    const touched = new Set(records.flatMap((r) => r.targets ?? r.entryIds));
+    if (state.task && state.taskTargets && [...touched].some((id) => state.taskTargets!.has(id))) {
+      cancelWork(state, true);
+    }
+    const replacedHeads = new Set(records.flatMap((r) => r.targets ?? []));
+    state.pending = [...(state.pending ?? []).filter((r) => !replacedHeads.has(r.headEntryId)), ...records];
     updateStatus(ctx, state);
     return true;
   };
 
-  const trigger = (ctx: ExtensionContext, manual = false): boolean => {
+  const runTrigger = (ctx: ExtensionContext, forced?: Trigger): boolean => {
     const config = loadConfig();
     if (!config.enabled) {
       cancelWork(state);
@@ -137,18 +154,22 @@ export default function contextFold(pi: ExtensionAPI): void {
       return false;
     }
     refresh(ctx, ctx.sessionManager.getBranch());
-    // 优先释放过程，不要为腾出工具输出占用的空间而折掉唯一的最终答复。
-    if (manual && stageManualArchive(ctx, config)) return true;
-    if (!manual && state.failures >= MAX_FAILURES) return false;
-    const reason = manual ? "manual" : automaticTrigger(ctx, state, config);
-    if (!reason) return false;
+    const manual = forced === "manual";
+    // 手动折叠先暂存近期过程归档，再继续检查是否还需启动后台历史摘要。
+    const archived = manual ? stageManualArchive(ctx, config) : false;
+    if (!manual && state.failures >= MAX_FAILURES) return archived;
+    const reason = forced ?? automaticTrigger(ctx, state, config);
+    if (!reason) return archived;
     const started = startSummarize(ctx, state, config, () => updateStatus(ctx, state), reason, pi.getThinkingLevel());
     updateStatus(ctx, state);
-    return started;
+    return archived || started;
   };
 
+  const trigger = (ctx: ExtensionContext, manual = false): boolean =>
+    runTrigger(ctx, manual ? "manual" : undefined);
+
   // 空闲期间只能生成摘要，不能追加 context_edit。先让下一次请求使用同一份草稿，
-  // 再在第一个可写边界持久化。其他扩展已改变历史前缀时不猜测消息对应关系。
+  // 再在第一个可写边界持久化。兼容其他扩展插入消息或微调普通消息。
   pi.on("context", (event, ctx) => {
     if (!loadConfig().enabled) {
       if (!state.task && !state.pending) return;
@@ -159,44 +180,94 @@ export default function contextFold(pi: ExtensionAPI): void {
     refresh(ctx, ctx.sessionManager.getBranch());
     const projection = ctx.sessionManager.buildSessionProjection().entries;
     const pending = pendingRecords(state, projection);
-    const discarded = discardedIds(projection);
-    if (!pending?.length && !discarded.size && !state.records.size) return;
-    // 已提交的投影仍沿用原消息角色；请求时与草稿统一转为独立的历史资料。
-    const edits = new Map<string, FoldRecord | null>();
-    for (const record of state.records.values()) edits.set(record.headEntryId, record);
-    for (const id of discarded) edits.set(id, null);
-    for (const record of pending ?? []) {
-      for (const id of record.targets ?? record.entryIds) edits.set(id, null);
-      edits.set(record.headEntryId, record);
-    }
-    const messages: typeof event.messages = [];
-    let index = 0;
+    const { discarded, repaired } = cleanupPlan(projection);
+    if (!pending?.length && !discarded.size && !repaired.size && !state.records.size) return;
+
+    const matchMessage = (
+      current: (typeof event.messages)[number],
+      original: (typeof event.messages)[number],
+    ): boolean => {
+      if (current.role !== original.role || current.timestamp !== original.timestamp) return false;
+      if (current.role === "toolResult" && original.role === "toolResult") {
+        return current.toolCallId === original.toolCallId;
+      }
+      return true;
+    };
+
+    // 先将投影条目按顺序对齐到当前请求消息，保留其他扩展额外插入的消息。
+    const matchedByEntry = new Map<string, Array<{ pos: number; intact: boolean }>>();
+    const entryAtPos = new Map<number, string>();
+    let cursor = 0;
     for (const { sourceEntry, messages: projected } of projection) {
-      if (!edits.size) break;
       for (const original of projected) {
         if (original.role === "system") continue;
-        const current = event.messages[index++];
-        if (!isDeepStrictEqual(current, original)) return;
-        const record = edits.get(sourceEntry.id);
-        if (record === undefined) {
-          messages.push(current);
-        } else if (record) {
-          if (current.role !== "user" && current.role !== "assistant" && current.role !== "toolResult") return;
-          // 其他扩展可能保留块头但删改正文，不得用旧记录还原已被移除的内容。
-          if (state.records.get(record.blockId) === record &&
-              !isDeepStrictEqual(current.content, summaryContent(record))) {
-            messages.push(current);
-          } else {
-            messages.push(memoryMessage(record, current.timestamp));
+        let found = -1;
+        for (let pos = cursor; pos < event.messages.length; pos++) {
+          if (matchMessage(event.messages[pos], original)) {
+            found = pos;
+            break;
           }
         }
+        if (found < 0) continue;
+        cursor = found + 1;
+        const current = event.messages[found];
+        const intact = "content" in current && "content" in original
+          ? isDeepStrictEqual(current.content, original.content)
+          : isDeepStrictEqual(current, original);
+        const list = matchedByEntry.get(sourceEntry.id) ?? [];
+        list.push({ pos: found, intact });
+        matchedByEntry.set(sourceEntry.id, list);
+        entryAtPos.set(found, sourceEntry.id);
       }
-      edits.delete(sourceEntry.id);
     }
-    if (edits.size) return;
-    // 最新一轮可能尚未写入会话，只处理已匹配的历史前缀，不按位置替换尾部。
-    return { messages: messages.concat(event.messages.slice(index)).map((message) =>
-      message.role === "assistant" ? cleanAssistant(message) : message) };
+
+    const isEntryIntact = (id: string) => {
+      const list = matchedByEntry.get(id);
+      return Boolean(list?.length && list.every((item) => item.intact));
+    };
+
+    // 已提交的投影仍沿用原消息角色；请求时与通过完整性校验的草稿统一转为只读历史资料。
+    const edits = new Map<string, FoldRecord | null>();
+    for (const record of state.records.values()) edits.set(record.headEntryId, record);
+    for (const id of discarded) {
+      if (isEntryIntact(id)) edits.set(id, null);
+    }
+    for (const record of pending ?? []) {
+      const targets = record.targets ?? record.entryIds;
+      if (!targets.every(isEntryIntact)) continue;
+      for (const id of targets) edits.set(id, null);
+      edits.set(record.headEntryId, record);
+    }
+
+    const messages: typeof event.messages = [];
+    for (let pos = 0; pos < event.messages.length; pos++) {
+      const current = event.messages[pos];
+      const entryId = entryAtPos.get(pos);
+      if (entryId !== undefined && edits.has(entryId)) {
+        const record = edits.get(entryId);
+        if (!record) continue;
+        if (current.role === "user" || current.role === "assistant" || current.role === "toolResult") {
+          edits.set(entryId, null);
+          if (state.records.get(record.blockId) === record) {
+            const c = current.content;
+            const first = typeof c === "string" ? c : c[0]?.type === "text" ? c[0].text : "";
+            if (!isFoldHeader(first, record.blockId)) {
+              messages.push(current.role === "assistant" ? cleanAssistant(current) : current);
+              continue;
+            }
+          }
+          messages.push(memoryMessage(record, current.timestamp));
+          continue;
+        }
+      }
+      if (entryId !== undefined && current.role === "assistant" && repaired.has(entryId) && isEntryIntact(entryId)) {
+        const patched = cleanAssistant({ ...current, content: repaired.get(entryId)! });
+        messages.push(patched.stopReason === "toolUse" ? { ...patched, stopReason: "stop" } : patched);
+        continue;
+      }
+      messages.push(current.role === "assistant" ? cleanAssistant(current) : current);
+    }
+    return { messages };
   });
 
   // 交互界面在 message_end 之前就会渲染增量，恢复旧会话时也会重新渲染原文。
@@ -210,7 +281,11 @@ export default function contextFold(pi: ExtensionAPI): void {
   });
 
   const calibrate = (ctx: ExtensionContext) => {
-    const next = computeCalibration(ctx.sessionManager.buildSessionProjection().entries, ctx.sessionManager.getBranch());
+    const next = computeCalibration(
+      ctx.sessionManager.buildSessionProjection().entries,
+      ctx.sessionManager.getBranch(),
+      state.tokenFixed,
+    );
     if (next === undefined) return;
     state.tokenScale = state.tokenScale === 0 ? next.scale : state.tokenScale * 0.7 + next.scale * 0.3;
     state.tokenFixed = state.tokenFixed === 0 ? next.fixed : state.tokenFixed * 0.7 + next.fixed * 0.3;
@@ -218,11 +293,14 @@ export default function contextFold(pi: ExtensionAPI): void {
 
   const commit = (event: AgentBeforeSettleEvent | TurnEndEvent, ctx: ExtensionContext) => {
     const config = loadConfig();
-    if (event.type === "turn_end" && state.awaitingUsageAfterFold && event.message.role === "assistant") {
+    if (event.type === "turn_end" && event.message.role === "assistant") {
       const { input, cacheRead, cacheWrite, output, totalTokens } = event.message.usage;
       if (totalTokens > 0) {
-        state.usageAfterFold = { input, cacheRead, cacheWrite, output };
-        state.awaitingUsageAfterFold = false;
+        if (state.awaitingUsageAfterFold) {
+          state.usageAfterFold = { input, cacheRead, cacheWrite, output };
+          state.awaitingUsageAfterFold = false;
+        }
+        calibrate(ctx);
       }
     }
     if (!config.enabled || event.entries.some((e) => e.type === "compaction" || e.type === "context_edit")) {
@@ -240,21 +318,33 @@ export default function contextFold(pi: ExtensionAPI): void {
     const completed = event.outcome === "completed" && !event.context.pendingMessages.length;
     const ready = completed && (settled ? !event.continue : toolUseEnd);
     // 有可写入的摘要时先写入，避免按未折叠的总量再启动一次归档。
-    const automatic = ready && !drafts.length && automaticTrigger(ctx, state, config);
-    // 清理独立于折叠阈值和最小收益，不占块号，也不写入召回记录。
-    const discarded = discardedIds(projection);
+    const automatic = ready && !applied.length && automaticTrigger(ctx, state, config);
+
+    const appliedIds = new Set(applied.flatMap((r) => r.targets ?? r.entryIds));
+    const { discarded, repaired } = cleanupPlan(projection);
+    const activeDiscarded = new Set<string>();
     for (const targetId of discarded) {
+      if (appliedIds.has(targetId) || state.taskTargets?.has(targetId)) continue;
+      activeDiscarded.add(targetId);
       drafts.push({ type: "context_edit", targetId, replacement: null });
     }
+    const activeRepaired = new Map<string, AssistantContent>();
+    for (const [targetId, content] of repaired) {
+      if (appliedIds.has(targetId) || state.taskTargets?.has(targetId)) continue;
+      activeRepaired.set(targetId, content);
+      drafts.push({ type: "context_edit", targetId, replacement: { content } });
+      drafts.push({ type: "custom", customType: "fold-answer", data: targetId });
+    }
+
     const view = automatic || drafts.length ? inspect(projection, state) : undefined;
-    // 本地归档不等后台模型。没有归档草稿时保留原任务，真正写入时再统一取消。
+    // 本地归档不等后台模型，且自动跳过后台任务正在处理的旧轮目标。
     if (automatic && view) {
       calibrate(ctx);
       const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
       const phase = settled ? "settled" : automatic === "pressure" ? "pressure" : "running";
       const reason = automatic === "pressure" ? "窗口保底保护" : "总上下文超出阈值";
       const archive = planArchive(projection, state, config, window, phase, [], view);
-      const records = archive.records.map((record) => ({ ...record, reason }));
+      const records = archive.records.map((record) => ({ ...record, reason: record.reason ?? reason }));
       applied.push(...records);
       drafts.push(...archive.answers, ...buildDrafts(records));
     }
@@ -262,21 +352,41 @@ export default function contextFold(pi: ExtensionAPI): void {
       if (!settled && automatic) trigger(ctx);
       return;
     }
-    if (view && (applied.length || discarded.size)) {
+    const stripped = new Set(drafts.flatMap((draft) =>
+      draft.type === "custom" && draft.customType === "fold-answer" && typeof draft.data === "string" ? [draft.data] : []));
+    if (view && (applied.length || activeDiscarded.size || activeRepaired.size)) {
       const scale = state.tokenScale || 1;
       const before = measureUsage(view, state);
-      const stripped = new Set(drafts.flatMap((draft) =>
-        draft.type === "custom" && draft.customType === "fold-answer" && typeof draft.data === "string" ? [draft.data] : []));
-      const after = measureUsage(view, state, applied, stripped, discarded);
+      const after = measureUsage(view, state, applied, stripped, activeDiscarded, activeRepaired);
       const reasons = new Set(applied.map((r) => r.reason ?? "历史整理"));
-      if (discarded.size) reasons.add("丢弃异常工具消息 " + discarded.size + " 条");
+      const cleanedCount = activeDiscarded.size + activeRepaired.size;
+      if (cleanedCount) reasons.add("清理异常工具消息 " + cleanedCount + " 条");
       const reason = [...reasons].join("、");
       drafts.push({ type: "custom", customType: "fold-stats", data: {
         reason, before: Math.round(before.total * scale), after: Math.round(after.total * scale),
       } });
+
+      // 本地归档虽将总量暂压回阈值下方，若历史区自身已超预算或总量仍超限，在落盘后的紧邻钩子启动后台历史摘要。
+      if (automatic) {
+        const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+        if (window > 0 && canFoldWindow(config, window)) {
+          const budgets = effectiveBudgets(config, window);
+          const historyOverBudget = after.history * scale > budgets.history;
+          const stillOverTotal = after.total * scale + state.tokenFixed > effectiveFoldAt(config, window);
+          if (historyOverBudget || stillOverTotal) state.deferredTrigger = automatic;
+        }
+      }
     }
-    // 后台任务基于旧投影，不能在本次改写之后覆盖新内容。
-    cancelWork(state);
+    // 仅当本次写入触碰了后台摘要锁定的目标条目时才中断后台任务。
+    const writtenIds = new Set([
+      ...applied.flatMap((r) => r.targets ?? r.entryIds),
+      ...stripped,
+      ...activeDiscarded,
+      ...activeRepaired.keys(),
+    ]);
+    if (state.task && state.taskTargets && [...writtenIds].some((id) => state.taskTargets!.has(id))) {
+      cancelWork(state);
+    }
     state.awaitingUsageAfterFold = true;
     state.usageAfterFold = undefined;
     updateStatus(ctx, state);
@@ -285,10 +395,20 @@ export default function contextFold(pi: ExtensionAPI): void {
   pi.on("turn_end", commit);
   pi.on("agent_before_settle", commit);
 
+  pi.on("turn_start", (_event, ctx) => {
+    const deferred = state.deferredTrigger;
+    if (!deferred) return;
+    state.deferredTrigger = undefined;
+    runTrigger(ctx, deferred);
+  });
+
   pi.on("agent_settled", (event, ctx) => {
+    const deferred = state.deferredTrigger;
+    state.deferredTrigger = undefined;
     refresh(ctx, ctx.sessionManager.getBranch());
-    // 本地归档后仍超过总阈值，才尝试后台摘要。
-    if (!event.aborted) trigger(ctx);
+    if (event.aborted) return;
+    if (deferred) runTrigger(ctx, deferred);
+    else trigger(ctx);
   });
 
   pi.on("before_agent_start", (event, ctx) => {
